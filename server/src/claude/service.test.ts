@@ -23,7 +23,8 @@ import type { CommandResult, CommandRunner } from '../ssh/index.js';
 import { TerminalManager } from '../terminal/index.js';
 import { addClaudeAccount } from './accounts.js';
 import { CLAUDE_NOT_AUTHENTICATED, requireClaudeAuth } from './guard.js';
-import { CLAUDE_STATUS_PROBE_CONCURRENCY, ClaudeService } from './service.js';
+import { CLAUDE_LAST_ANSWER_TRUST_MS, CLAUDE_STATUS_PROBE_CONCURRENCY, ClaudeService } from './service.js';
+import { parseDockerTime, removeStaleProbes } from './status.js';
 
 const LOGGED_OUT = JSON.stringify({ loggedIn: false, authMethod: 'none' });
 
@@ -56,6 +57,8 @@ describe('claude service: per-account status', () => {
   let maxInFlight: number;
   /** Lets a test hold every probe open until it resolves this. */
   let gate: Promise<void>;
+  /** Accounts whose probe times out, as while the Docker daemon is stalled. */
+  let timingOut: Set<string>;
 
   const run: CommandRunner = async (_command, args): Promise<CommandResult> => {
     // `docker rm -f` of a login container.
@@ -66,6 +69,7 @@ describe('claude service: per-account status', () => {
     maxInFlight = Math.max(maxInFlight, inFlight);
     await gate;
     inFlight -= 1;
+    if (timingOut.has(account)) return { code: 1, stdout: '', stderr: '', timedOut: true };
     const email = signedIn.get(account);
     return {
       code: email === undefined ? 1 : 0,
@@ -125,6 +129,7 @@ describe('claude service: per-account status', () => {
     inFlight = 0;
     maxInFlight = 0;
     gate = Promise.resolve();
+    timingOut = new Set();
     service = fresh();
   });
 
@@ -295,6 +300,54 @@ describe('claude service: per-account status', () => {
     assert.deepEqual(probes, [a.id, a.id, a.id]);
   });
 
+  it('lets a launch through on the last "signed in" when the probe cannot run', async () => {
+    service = fresh(0);
+    const a = addClaudeAccount(config, db);
+    signedIn.set(a.id, 'a@example.com');
+    await service.statuses();
+    // Past the ten minutes a recent answer is trusted on its own.
+    const answered = (service as unknown as { answered: Map<string, { checkedAt: string }> }).answered;
+    const old = answered.get(a.id);
+    assert.ok(old !== undefined);
+    answered.set(a.id, { ...old, checkedAt: new Date(Date.now() - 60 * 60_000).toISOString() });
+
+    timingOut.add(a.id);
+    const result = await guard();
+
+    assert.equal(result.passed, true);
+    assert.deepEqual(probes, [a.id, a.id], 'it did try the probe first');
+  });
+
+  it('uses the account row after a restart, when the probe cannot run', async () => {
+    const a = addClaudeAccount(config, db);
+    signedIn.set(a.id, 'a@example.com');
+    await service.statuses();
+    service = fresh(0);
+
+    timingOut.add(a.id);
+    assert.equal((await guard()).passed, true);
+  });
+
+  it('still blocks when the probe cannot run and the last answer is too old', () => {
+    const a = addClaudeAccount(config, db);
+    db.prepare('UPDATE claude_accounts SET auth_method = ?, updated_at = ? WHERE id = ?').run(
+      'claude.ai',
+      new Date(Date.now() - CLAUDE_LAST_ANSWER_TRUST_MS - 60_000).toISOString(),
+      a.id,
+    );
+    assert.equal(service.lastAnswerSignedIn(a.id), false);
+  });
+
+  it('blocks when the probe cannot run and the CLI never said "signed in"', async () => {
+    const a = addClaudeAccount(config, db);
+    timingOut.add(a.id);
+
+    const result = await guard();
+
+    assert.equal(result.passed, false);
+    assert.match((result.body as { message: string }).message, /timed out/);
+  });
+
   it('resolves the implicit default to the first signed-in account, and follows a sign-out (US-007)', async () => {
     service = fresh(0);
     const a = addClaudeAccount(config, db);
@@ -331,5 +384,45 @@ describe('claude service: per-account status', () => {
     assert.equal(getClaudeAccount(db, only.id), null);
     assert.deepEqual((await service.state()).accounts, []);
     assert.equal((await service.state()).defaultAccountId, null);
+  });
+});
+
+describe('claude probe sweep', () => {
+  const NOW = Date.parse('2026-11-28T17:00:00Z');
+  const config = loadConfig({ DATA_DIR: os.tmpdir(), CLAUDE_PROBE_TIMEOUT_MS: '90000' });
+
+  it('reads the time docker ps prints', () => {
+    assert.equal(parseDockerTime('2026-11-28 16:41:46 +0000 UTC'), Date.parse('2026-11-28T16:41:46Z'));
+    assert.equal(parseDockerTime('2026-11-28 17:41:46 +0100 CET'), Date.parse('2026-11-28T16:41:46Z'));
+    assert.equal(parseDockerTime('About an hour ago'), null);
+  });
+
+  it('removes only probe containers past their timeout', async () => {
+    const calls: string[][] = [];
+    const run: CommandRunner = (_command, args) => {
+      calls.push([...args]);
+      const stdout =
+        args[0] === 'ps'
+          ? [
+              'old1\t2026-11-28 16:41:46 +0000 UTC',
+              // Two minutes old: a 90 s probe plus the minute of grace has not passed.
+              'young\t2026-11-28 16:58:30 +0000 UTC',
+              'odd\tsometime',
+              'old2\t2026-11-28 09:00:01 +0000 UTC',
+            ].join('\n')
+          : '';
+      return Promise.resolve({ code: 0, stdout, stderr: '', timedOut: false });
+    };
+
+    assert.equal(await removeStaleProbes(config, run, NOW), 2);
+    assert.deepEqual(calls[0]?.slice(0, 4), ['ps', '--all', '--filter', 'label=chief-web.role=claude-auth-probe']);
+    assert.deepEqual(calls[1], ['rm', '--force', 'old1', 'old2']);
+  });
+
+  it('never throws, and removes nothing it could not list', async () => {
+    const run: CommandRunner = () => Promise.resolve({ code: 0, stdout: '', stderr: '', timedOut: true });
+    assert.equal(await removeStaleProbes(config, run, NOW), 0);
+    const broken: CommandRunner = () => Promise.reject(new Error('no docker'));
+    assert.equal(await removeStaleProbes(config, broken, NOW), 0);
   });
 });

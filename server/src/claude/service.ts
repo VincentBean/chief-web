@@ -26,7 +26,7 @@ import {
   removeClaudeAccount,
   setDefaultClaudeAccount,
 } from './accounts.js';
-import { type ClaudeAuthStatus, probeClaudeAuth } from './status.js';
+import { type ClaudeAuthStatus, probeClaudeAuth, removeStaleProbes } from './status.js';
 import type { ClaudeUsage } from './usage.js';
 
 /** Where the account views read each account's cached plan usage from (US-005). */
@@ -63,6 +63,19 @@ export const CLAUDE_STATUS_PROBE_CONCURRENCY = 3;
  * container on a busy host can take longer than the request it would hold up.
  */
 export const CLAUDE_SIGNED_IN_TRUST_MS = 10 * 60_000;
+
+/**
+ * How long the CLI's last "signed in" stands in for a probe that could not
+ * run at all. A probe needs a new container, so it fails exactly when the
+ * Docker daemon stalls, and that says nothing about the credentials. Only an
+ * answer from the CLI itself ("signed out") blocks sooner.
+ */
+export const CLAUDE_LAST_ANSWER_TRUST_MS = 24 * 60 * 60_000;
+
+/** How often leftover probe containers are looked for and removed. */
+export const CLAUDE_PROBE_SWEEP_MS = 10 * 60_000;
+/** The first sweep, soon after startup but off its critical path. */
+const FIRST_PROBE_SWEEP_MS = 30_000;
 
 export interface ClaudeLoginView {
   /** True while a login terminal is open and its process still running. */
@@ -155,6 +168,7 @@ export class ClaudeService {
   /** The last answer the CLI itself gave per account; a failed probe is not one. */
   private readonly answered = new Map<string, ClaudeAuthStatus>();
   private login: OpenLogin | null = null;
+  private sweeper: NodeJS.Timeout | null = null;
 
   constructor(
     private readonly config: Config,
@@ -206,9 +220,49 @@ export class ClaudeService {
     return listClaudeAccounts(this.db).some((account) => {
       const answer = this.answered.get(account.id);
       if (answer === undefined || !answer.authenticated) return false;
-      const age = now - Date.parse(answer.checkedAt);
-      return Number.isFinite(age) && age >= 0 && age < CLAUDE_SIGNED_IN_TRUST_MS;
+      return withinMs(answer.checkedAt, CLAUDE_SIGNED_IN_TRUST_MS, now);
     });
+  }
+
+  /**
+   * Whether the last answer the CLI gave for this account, within
+   * {@link CLAUDE_LAST_ANSWER_TRUST_MS}, was "signed in". For the guard, when
+   * the newest probe could not run.
+   *
+   * Without an answer since this server started, the row stands in for it: a
+   * probe that answers "signed in" writes the auth method (and so bumps
+   * `updatedAt`), and one that answers "signed out" clears it.
+   */
+  lastAnswerSignedIn(accountId: string): boolean {
+    const answer = this.answered.get(accountId);
+    if (answer !== undefined) return answer.authenticated && withinMs(answer.checkedAt, CLAUDE_LAST_ANSWER_TRUST_MS);
+    const account = getClaudeAccount(this.db, accountId);
+    return account !== null && account.authMethod !== null && withinMs(account.updatedAt, CLAUDE_LAST_ANSWER_TRUST_MS);
+  }
+
+  /**
+   * Starts removing leftover probe containers: once shortly after startup,
+   * then every {@link CLAUDE_PROBE_SWEEP_MS}. A probe that timed out tries to
+   * remove its own container, but during a Docker stall that removal times out
+   * too, and the containers pile up in `Created`.
+   */
+  start(): void {
+    if (this.sweeper !== null) return;
+    this.scheduleSweep(FIRST_PROBE_SWEEP_MS);
+  }
+
+  stop(): void {
+    if (this.sweeper !== null) clearTimeout(this.sweeper);
+    this.sweeper = null;
+  }
+
+  private scheduleSweep(delayMs: number): void {
+    this.sweeper = setTimeout(() => {
+      void removeStaleProbes(this.config, this.run).finally(() => {
+        if (this.sweeper !== null) this.scheduleSweep(CLAUDE_PROBE_SWEEP_MS);
+      });
+    }, delayMs);
+    this.sweeper.unref();
   }
 
   /**
@@ -555,6 +609,12 @@ export class ClaudeService {
     const age = Date.now() - Date.parse(status.checkedAt);
     return Number.isFinite(age) && age >= 0 && age < this.config.claudeStatusCacheMs;
   }
+}
+
+/** Whether an ISO time lies within the last `ms` milliseconds. */
+function withinMs(iso: string, ms: number, now = Date.now()): boolean {
+  const age = now - Date.parse(iso);
+  return Number.isFinite(age) && age >= 0 && age < ms;
 }
 
 function accountStatusView(

@@ -140,9 +140,24 @@ defaultIsExplicit, login }`.
 /api/sessions` and planning answer `409 claude_not_authenticated` with what to
 do about it, and the home page says so too. A session container whose agent
 cannot authenticate would otherwise fail at its first invocation, far from the
-cause. A status check that cannot run (Docker unreachable, runner image
-missing) counts as not signed in: chief-web fails closed and reports the
-reason.
+cause.
+
+The guard asks as little as it can:
+
+- A "signed in" from the last 10 minutes lets a launch through without a new
+  check.
+- After that, every account is checked again.
+- A check that cannot run proves nothing about the credentials. Examples are a
+  timeout while the Docker daemon stalls, Docker being unreachable, or the
+  runner image missing. For such an account, the last answer the CLI gave
+  stands for up to 24 hours, read from the account row after a restart.
+- Only a "signed out" from the CLI itself, or no usable answer at all, blocks
+  the launch. In that case chief-web fails closed and reports the reason.
+
+A check that times out tries to remove its container. During a Docker stall
+that removal can time out too, so the server also removes every check container
+older than `CLAUDE_PROBE_TIMEOUT_MS` plus a minute: once 30 seconds after
+startup, then every 10 minutes.
 
 ## Plan usage and token refresh
 

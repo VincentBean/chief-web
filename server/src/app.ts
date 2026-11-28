@@ -299,6 +299,7 @@ export function createApp(
     deps.claude ??
     createClaudeService(config, db, terminals, hostPaths, deps.runCommand, claudeUsage);
   api.use(createClaudeRouter(claude));
+  claude.start();
 
   // Mounted ahead of the sessions router so creating a session — and retrying
   // its setup, which spawns the same container — is blocked, with a reason,
