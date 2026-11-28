@@ -46,6 +46,7 @@ agent loose in the clone:
 | The session name | The pull request's own title |
 | The two branch names | The session row |
 | The titles of the **finished** stories | The session's stories, in priority order |
+| The finished stories' acceptance criteria | The session's `prd.md`, for the [test steps](#test-steps) only. Left out when the PRD cannot be read |
 
 The diff is read against the remote-tracking ref (`origin/<target>`), which is
 the same range the pull request itself shows, and it is bounded twice: at
@@ -103,6 +104,32 @@ description.
 What comes back is cleaned before it is published: the agent log lines are
 dropped, a code fence wrapped around the whole answer is unwrapped, and the
 result is capped at 4000 characters.
+
+## Test steps
+
+The same pass writes a second file, `test-instructions.md`, next to the
+description: numbered steps for a person who tries the change by hand before it
+is merged. It costs no extra agent run.
+
+- At most 8 steps and under 120 words, with no heading.
+- Setup first, only when the diff shows it is needed (a new setting, a
+  migration, an environment variable).
+- The exact page, command, button or field, as the diff names it, and what the
+  tester should see.
+- One sentence instead of steps when the change cannot be seen by hand, such as
+  a refactor or a test-only change.
+
+The acceptance criteria of the finished stories go into the prompt as fenced
+data, to help choose what to test. The prompt says to test only what the diff
+built. The steps are cleaned like the description, capped at 2000 characters,
+and stored on the session (`test_instructions`). Only the file is read: there is
+no fallback to the agent's reply, because the reply is already the
+description's fallback.
+
+The steps do not go into the pull request body. When the session came from a
+[Plane story](plane.md), they are posted on the story when it moves to review.
+A pass that wrote a description but no steps still succeeds, and the steps are
+simply missing.
 
 ## The model and the time it gets
 

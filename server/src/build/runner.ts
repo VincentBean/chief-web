@@ -81,6 +81,14 @@ export interface AgentInvocation {
    */
   readonly onToolCall?: (call: AgentToolCall) => void;
   /**
+   * Called with the agent's stdout exactly as the CLI printed it, before any
+   * rendering: the `stream-json` lines themselves. A headless planning draft
+   * reads its Claude session id and its final answer from them.
+   */
+  readonly onRawOutput?: (text: string) => void;
+  /** `--resume` for this run: the Claude session to carry on. Absent passes no flag. */
+  readonly resumeId?: string | null;
+  /**
    * The story worktree to run in (async stories US-006). Given one, the agent
    * runs there and records its pid under the story and attempt instead of the
    * iteration; `null`/absent runs it in the clone, as always.
@@ -213,6 +221,7 @@ export class ContainerAgentRunner implements AgentRunner {
       invocation.effort,
       invocation.mcpConfigFile,
       invocation.story,
+      invocation.resumeId,
     );
     const tag =
       invocation.story == null
@@ -221,6 +230,7 @@ export class ContainerAgentRunner implements AgentRunner {
     const stream = this.exec.streamExec?.bind(this.exec);
     if (stream === undefined) {
       const collected = await this.exec.runExec(invocation.containerId, spec, invocation.timeoutMs);
+      invocation.onRawOutput?.(collected.stdout);
       await this.sweepLeftovers(invocation.sessionId, invocation.containerId, tag);
       const output = renderWhole(collected);
       invocation.onOutput?.(output);
@@ -247,6 +257,7 @@ export class ContainerAgentRunner implements AgentRunner {
       // Everything is kept here, so the daemon client keeps nothing.
       maxOutputChars: 0,
       onOutput: ({ stream: which, text }) => {
+        if (which !== 'stderr') invocation.onRawOutput?.(text);
         emit(which === 'stderr' ? text : formatter.push(text));
       },
     });

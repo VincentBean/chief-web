@@ -221,6 +221,12 @@ export interface Session {
    */
   readonly prDescription: string | null;
   /**
+   * How to check the change by hand: numbered steps the description agent
+   * writes next to the description, posted on the Plane story when it moves to
+   * review. Null until written, and when the pass did not write any.
+   */
+  readonly testInstructions: string | null;
+  /**
    * The feedback this session was started from (voice feedback US-001): what
    * the operator said or typed about the running app, kept on the session so
    * planning, a resume in the terminal and the session page can all read it.
@@ -311,6 +317,7 @@ export interface UpdateSessionInput {
   readonly pushedOnly?: boolean;
   readonly recurringTaskId?: string | null;
   readonly prDescription?: string | null;
+  readonly testInstructions?: string | null;
   readonly feedback?: string | null;
   readonly effort?: EffortLevel | null;
   readonly claudeAccountId?: string | null;
@@ -342,6 +349,7 @@ const COLUMNS: Record<keyof UpdateSessionInput, string> = {
   pushedOnly: 'pushed_only',
   recurringTaskId: 'recurring_task_id',
   prDescription: 'pr_description',
+  testInstructions: 'test_instructions',
   feedback: 'feedback',
   effort: 'effort',
   claudeAccountId: 'claude_account_id',
@@ -429,6 +437,7 @@ export function mapSession(row: Row): Session {
     pushedOnly: integer(row, 'pushed_only') === 1,
     recurringTaskId: nullableText(row, 'recurring_task_id'),
     prDescription: nullableText(row, 'pr_description'),
+    testInstructions: nullableText(row, 'test_instructions'),
     feedback: nullableText(row, 'feedback'),
     effort: effortOf(row),
     claudeAccountId: nullableText(row, 'claude_account_id'),
@@ -465,6 +474,7 @@ export function createSession(db: Database, input: CreateSessionInput): Session 
     pushedOnly: false,
     recurringTaskId: input.recurringTaskId ?? null,
     prDescription: null,
+    testInstructions: null,
     feedback: input.feedback ?? null,
     effort: input.effort ?? null,
     claudeAccountId: input.claudeAccountId ?? null,

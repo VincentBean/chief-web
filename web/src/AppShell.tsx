@@ -43,6 +43,7 @@ const NAV: readonly NavItem[] = [
   { href: '/recurring-tasks', label: 'Recurring tasks', icon: 'clock', key: 'c', match: ['/recurring-tasks'] },
   { href: '/repositories', label: 'Repositories', icon: 'repo', key: 'r', match: ['/repositories'] },
   { href: '/sentry', label: 'Sentry', icon: 'alert', key: 'y', match: ['/sentry'] },
+  { href: '/plane', label: 'Plane', icon: 'tasklist', key: 'l', match: ['/plane'] },
   { href: '/terminal', label: 'Terminals', icon: 'terminal', key: 't', match: ['/terminal'] },
   { href: '/settings', label: 'Settings', icon: 'gear', key: ',', match: ['/settings'] },
 ];

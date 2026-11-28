@@ -41,6 +41,13 @@ import {
   SettingsError,
   updateAppSettings,
 } from '../settings/index.js';
+import {
+  type PlaneSettingsUpdate,
+  parsePlaneSettingsUpdate,
+  readPlaneSettings,
+  validatePlaneSettingsUpdate,
+  writePlaneSettings,
+} from '../settings/plane.js';
 
 /** A rejected request body: an error code plus something to show the operator. */
 interface Invalid {
@@ -74,8 +81,12 @@ export function createSettingsRouter(
 ): Router {
   const router = Router();
 
+  // The Plane settings live in their own module and their own nested object
+  // (Plane B1); the view is the two put together.
+  const view = (): unknown => ({ ...readAppSettings(db, config), plane: readPlaneSettings(db) });
+
   router.get('/settings', (_req, res) => {
-    res.status(200).json(readAppSettings(db, config));
+    res.status(200).json(view());
   });
 
   // Every field is optional and an omitted one is left alone, so PUT has
@@ -86,10 +97,25 @@ export function createSettingsRouter(
       res.status(400).json(parsed);
       return;
     }
+    let plane: PlaneSettingsUpdate | null = null;
+    const rawPlane = (req.body as Record<string, unknown>)['plane'];
+    if (rawPlane !== undefined) {
+      const parsedPlane = parsePlaneSettingsUpdate(rawPlane);
+      if ('error' in parsedPlane) {
+        res.status(400).json(parsedPlane);
+        return;
+      }
+      plane = parsedPlane;
+    }
 
     let saved;
     try {
-      saved = updateAppSettings(db, config, parsed);
+      // Checked before anything is written, so a refused Plane field saves
+      // nothing at all rather than half the form.
+      if (plane !== null) validatePlaneSettingsUpdate(db, plane);
+      updateAppSettings(db, config, parsed);
+      if (plane !== null) writePlaneSettings(db, plane);
+      saved = view();
     } catch (error) {
       if (!(error instanceof SettingsError)) throw error;
       res.status(error.status).json({ error: error.code, message: error.message });

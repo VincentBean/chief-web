@@ -32,6 +32,8 @@ import {
 } from './prompts.js';
 import type { VoiceEventSink } from '../voice/events.js';
 
+import { DRAFT_HANDOVER_PROMPT } from './draft-prompts.js';
+
 /**
  * The planning terminal of a `pending` session (US-011).
  *
@@ -98,6 +100,16 @@ export interface PlanningView {
 }
 
 /** The slice of the session voice agent registry planning asks. */
+/**
+ * The headless planning drafts (headless planning A2), as the terminal sees
+ * them: never open a second `claude` beside a running draft, and carry a
+ * finished one on in the terminal ("Continue in terminal").
+ */
+export interface DraftLock {
+  isDrafting(sessionId: string): boolean;
+  claudeSessionId(sessionId: string): string | null;
+}
+
 export interface VoiceAgentLock {
   isAlive(sessionId: string): boolean;
   /** Ends the session's voice agent, and moves a call focused on it back to chief (voice US-025). */
@@ -141,6 +153,8 @@ export class PlanningService {
   private readonly validPrds = new Map<string, string | null>();
   /** Starts in flight, so a double click cannot open two `claude` processes. */
   private readonly starting = new Map<string, Promise<PlanningView>>();
+  /** Set once the draft service exists; it is built after this one. */
+  private drafts: DraftLock | null = null;
 
   constructor(
     private readonly config: Config,
@@ -152,6 +166,11 @@ export class PlanningService {
     /** The session voice agents (voice US-018): a live one keeps the terminal shut. */
     private readonly voiceAgents: VoiceAgentLock | null = null,
   ) {}
+
+  /** Wires the headless drafts in, which are built after this service. */
+  setDrafts(drafts: DraftLock): void {
+    this.drafts = drafts;
+  }
 
   /** Whether the session's planning `claude` is running right now (the voice call's side of the lock). */
   isTerminalRunning(sessionId: string): boolean {
@@ -261,6 +280,13 @@ export class PlanningService {
         `"${session.name}" is being planned by voice. Hang up or leave the session agent first.`,
       );
     }
+    if (intent === 'plan' && this.drafts?.isDrafting(session.id) === true) {
+      throw new PlanningError(
+        409,
+        'session_drafting',
+        `Claude is drafting the plan for "${session.name}" headlessly. Wait for the draft to finish first.`,
+      );
+    }
     if ((input.context ?? '').length > MAX_CONTEXT_LENGTH) {
       throw new PlanningError(
         400,
@@ -299,7 +325,11 @@ export class PlanningService {
     // `decide` terminal never resumes one — it is about a question that was
     // asked long after any planning conversation ended.
     const voice = decision === null ? getVoiceSessionAgent(this.db, session.id) : null;
-    const resumeId = voice?.mode === 'plan' ? voice.claudeSessionId : null;
+    const voiceResumeId = voice?.mode === 'plan' ? voice.claudeSessionId : null;
+    // Otherwise a headless draft carries on here (headless planning A2): its
+    // conversation already holds the PRD rules and every answer so far.
+    const draftResumeId = decision === null && voiceResumeId === null ? (this.drafts?.claudeSessionId(session.id) ?? null) : null;
+    const resumeId = voiceResumeId ?? draftResumeId;
     const prompt =
       decision !== null
         ? decidePlanningPrompt({
@@ -310,9 +340,11 @@ export class PlanningService {
             recommendation: decision.recommendation,
             storyId: decision.storyId,
           })
-        : resumeId !== null
+        : voiceResumeId !== null
           ? VOICE_HANDOVER_PROMPT
-          : planningPrompt(prdMode, {
+          : draftResumeId !== null
+            ? DRAFT_HANDOVER_PROMPT
+            : planningPrompt(prdMode, {
               sessionName: session.name,
               featureBranch: session.featureBranch,
               repositoryName: repository?.name ?? session.repositoryId,

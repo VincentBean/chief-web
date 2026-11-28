@@ -195,8 +195,9 @@ export function agentExecSpec(
   effort?: string | null,
   mcpConfigFile?: string | null,
   story?: StoryTarget | null,
+  resumeId?: string | null,
 ): ExecSpec {
-  const command = agentCommand(prompt, model, advisor, effort, mcpConfigFile);
+  const command = agentCommand(prompt, model, advisor, effort, mcpConfigFile, resumeId);
   return {
     cmd:
       story == null

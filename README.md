@@ -75,6 +75,10 @@ background, instead of babysitting one terminal per feature.
   approve one: tick the approved issues you want and they become a single
   session behind a single pull request. Merge it and the issues are resolved in
   Sentry too. [Sentry](docs/sentry.md)
+- **Plans Plane stories.** Move a story to the status you chose and it becomes
+  a session with a drafted PRD. The questions Claude could not settle wait as
+  cards on the session page. The story moves along in Plane as the work does.
+  [Plane](docs/plane.md)
 - **Gives you a terminal in the browser.** A real shell inside any running
   container. Close the tab, come back, the output is still there.
   [Terminals](docs/interface.md#browser-terminals)
@@ -303,6 +307,7 @@ The rest of the manual is in [`docs/`](docs/):
 | [Scheduling and concurrency](docs/scheduling.md) | scheduled starts, recurring tasks and the build queue |
 | [Merge conflict fixer](docs/merge-conflicts.md) | how conflicts get resolved, and what letting it push means |
 | [Sentry auto-fixer](docs/sentry.md) | linking a project, approving proposed fix plans, and what gets fixed |
+| [Plane](docs/plane.md) | picking up Plane stories, the three statuses, and what is written back |
 | [Web interface](docs/interface.md) | the pages, the shortcuts, the settings |
 | [Voice calls](docs/voice.md) | setting up a call with chief, what it can do by voice, providers and costs, privacy and latency |
 | [Claude authentication](docs/claude-auth.md) | Claude accounts: adding, removing, the automatic choice, the default, usage, failover, upgrading from one login |

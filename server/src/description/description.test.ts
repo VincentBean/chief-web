@@ -19,9 +19,10 @@ import {
   listStories,
 } from '../db/index.js';
 import type { ExecOutput, ExecSpec } from '../docker/index.js';
-import { sessionWorkspaceDir } from '../orchestrator/index.js';
+import { sessionRepoDir, sessionWorkspaceDir } from '../orchestrator/index.js';
+import { prdPathFor } from '../prd/index.js';
 import type { SessionContainers, SessionExecutor } from '../sessions/index.js';
-import { CONTAINER_DESCRIPTION_PATH } from './prompts.js';
+import { CONTAINER_DESCRIPTION_PATH, CONTAINER_TEST_INSTRUCTIONS_PATH } from './prompts.js';
 import {
   DESCRIPTION_ITERATION,
   DescriptionService,
@@ -112,6 +113,9 @@ describe('the description pass', () => {
     fs.writeFileSync(descriptionFile(), raw);
   };
 
+  const testFile = (): string =>
+    path.join(sessionWorkspaceDir(config, session.id), path.basename(CONTAINER_TEST_INSTRUCTIONS_PATH));
+
   /** What the agent writes while it runs; the file appears mid-pass. */
   const agentWrites = (raw: string): void => {
     runner.behaviour = () => { writeDescription(raw); };
@@ -180,6 +184,64 @@ describe('the description pass', () => {
     // An outstanding story was not built, so it is not described as if it was.
     assert.ok(!prompt.includes('Insert it into the body'));
     assert.ok(prompt.includes('BEGIN UNTRUSTED BRANCH DIFF'), 'the diff is fenced');
+  });
+
+  it('returns the test steps the agent wrote next to the description', async () => {
+    runner.behaviour = () => {
+      writeDescription(DESCRIPTION);
+      fs.writeFileSync(testFile(), '```markdown\n1. Open Settings.\n2. Press Save. A toast says it saved.\n```\n');
+    };
+
+    const result = await service().describe(session, stories);
+
+    assert.equal(result.ok, true);
+    assert.equal(result.testInstructions, '1. Open Settings.\n2. Press Save. A toast says it saved.');
+  });
+
+  it('has no test steps when the agent wrote none, and keeps the description', async () => {
+    fs.mkdirSync(path.dirname(testFile()), { recursive: true });
+    fs.writeFileSync(testFile(), '1. Steps from an earlier delivery.');
+    agentWrites(DESCRIPTION);
+
+    const result = await service().describe(session, stories);
+
+    assert.equal(result.ok, true);
+    assert.equal(result.description, DESCRIPTION);
+    assert.equal(result.testInstructions, null, 'an older file is cleared, never reused');
+  });
+
+  it('gives the agent the finished stories\' acceptance criteria for the steps', async () => {
+    const prd = path.join(sessionRepoDir(config, session.id), prdPathFor(session.name));
+    fs.mkdirSync(path.dirname(prd), { recursive: true });
+    fs.writeFileSync(
+      prd,
+      [
+        '# PRD: Descriptions',
+        '',
+        '### US-001: Description generator module',
+        '**Status:** done',
+        '**Priority:** 1',
+        '**Description:** Writes it.',
+        '',
+        '- [x] The body starts with What this does',
+        '',
+        '### US-002: Insert it into the body',
+        '**Status:** todo',
+        '**Priority:** 2',
+        '**Description:** Not built.',
+        '',
+        '- [ ] An unbuilt criterion',
+        '',
+      ].join('\n'),
+    );
+    agentWrites(DESCRIPTION);
+
+    await service().describe(session, stories);
+    const prompt = runner.invocations[0]?.prompt ?? '';
+
+    assert.ok(prompt.includes('  - The body starts with What this does'));
+    assert.ok(!prompt.includes('An unbuilt criterion'), 'only finished stories are tested');
+    assert.ok(prompt.includes(CONTAINER_TEST_INSTRUCTIONS_PATH));
   });
 
   it('takes the diff from the branch against its pull request target', async () => {

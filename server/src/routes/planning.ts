@@ -2,7 +2,11 @@ import { type Response, Router } from 'express';
 
 import type { Database } from '../db/index.js';
 import {
+  type DraftAnswer,
   MAX_CONTEXT_LENGTH,
+  MAX_DRAFT_ANSWER_CHARS,
+  type PlanningDraftService,
+  type PlanningDraftView,
   PlanningError,
   type PlanningService,
   type PlanningView,
@@ -15,7 +19,12 @@ import { getPlanningQuestions } from '../settings/index.js';
  */
 export interface PlanningPayload extends PlanningView {
   readonly questions: string[];
+  /** The headless draft (headless planning A4); `null` when there is none. */
+  readonly draft: PlanningDraftView | null;
 }
+
+/** The most answers one round may carry; the planner asks at most six. */
+const MAX_ANSWERS = 20;
 
 /** A rejected request body: an error code plus something to show the operator. */
 interface Invalid {
@@ -36,12 +45,88 @@ interface Invalid {
  * is waiting for an answer. Same terminal, same container, same lock — which
  * is exactly why it is this route and not one of its own.
  */
-export function createPlanningRouter(planning: PlanningService, db: Database): Router {
+export function createPlanningRouter(
+  planning: PlanningService,
+  db: Database,
+  drafts: PlanningDraftService | null = null,
+): Router {
   const router = Router();
   const payload = (view: PlanningView): PlanningPayload => ({
     ...view,
     questions: getPlanningQuestions(db),
+    draft: drafts?.view(view.sessionId) ?? null,
   });
+  /** The draft endpoints answer the whole planning payload, so one poll shape serves all. */
+  const draftRoute = (handler: (sessionId: string, body: Record<string, unknown>) => Invalid | null, status = 200) =>
+    (req: { params: { id: string }; body: unknown }, res: Response): void => {
+      if (drafts === null) {
+        res.status(404).json({ error: 'drafts_unavailable', message: 'Headless planning is not available.' });
+        return;
+      }
+      const body = req.body ?? {};
+      if (typeof body !== 'object' || Array.isArray(body)) {
+        res.status(400).json({ error: 'invalid_body', message: 'Expected a JSON object.' });
+        return;
+      }
+      try {
+        const invalid = handler(req.params.id, body as Record<string, unknown>);
+        if (invalid !== null) {
+          res.status(400).json(invalid);
+          return;
+        }
+        res.status(status).json(payload(planning.status(req.params.id)));
+      } catch (cause: unknown) {
+        respondWithFailure(res, cause);
+      }
+    };
+
+  // "Draft it for me" (headless planning A4).
+  router.post(
+    '/sessions/:id/planning/draft',
+    draftRoute((sessionId, body) => {
+      const context = parseContext(body['context']);
+      if ('error' in context) return context;
+      drafts?.begin(sessionId, context);
+      return null;
+    }, 201),
+  );
+
+  router.post(
+    '/sessions/:id/planning/answers',
+    draftRoute((sessionId, body) => {
+      const answers = parseAnswers(body['answers']);
+      if ('error' in answers) return answers;
+      const note = body['note'];
+      if (note !== undefined && note !== null && typeof note !== 'string') {
+        return { error: 'invalid_note', message: 'note must be a string.' };
+      }
+      if (typeof note === 'string' && note.length > MAX_CONTEXT_LENGTH) {
+        return { error: 'note_too_long', message: `Keep the note under ${String(MAX_CONTEXT_LENGTH)} characters.` };
+      }
+      drafts?.answer(sessionId, answers.answers, typeof note === 'string' ? note : null);
+      return null;
+    }),
+  );
+
+  router.post(
+    '/sessions/:id/planning/revise',
+    draftRoute((sessionId, body) => {
+      const note = body['note'];
+      if (typeof note !== 'string' || note.trim() === '') {
+        return { error: 'invalid_note', message: 'Say what should change.' };
+      }
+      drafts?.revise(sessionId, note);
+      return null;
+    }),
+  );
+
+  router.post(
+    '/sessions/:id/planning/draft/retry',
+    draftRoute((sessionId) => {
+      drafts?.retry(sessionId);
+      return null;
+    }),
+  );
 
   router.get('/sessions/:id/planning', (req, res) => {
     try {
@@ -127,4 +212,25 @@ function parseContext(raw: unknown): { context?: string } | Invalid {
     };
   }
   return context === '' ? {} : { context };
+}
+
+function parseAnswers(raw: unknown): { answers: DraftAnswer[] } | Invalid {
+  if (!Array.isArray(raw) || raw.length === 0 || raw.length > MAX_ANSWERS) {
+    return { error: 'invalid_answers', message: 'answers must be a non-empty list.' };
+  }
+  const answers: DraftAnswer[] = [];
+  for (const entry of raw) {
+    if (typeof entry !== 'object' || entry === null) {
+      return { error: 'invalid_answers', message: 'Each answer must be an object.' };
+    }
+    const { questionId, answer } = entry as Record<string, unknown>;
+    if (typeof questionId !== 'string' || questionId === '' || typeof answer !== 'string') {
+      return { error: 'invalid_answers', message: 'Each answer needs a questionId and an answer.' };
+    }
+    if (answer.length > MAX_DRAFT_ANSWER_CHARS) {
+      return { error: 'answer_too_long', message: `Keep each answer under ${String(MAX_DRAFT_ANSWER_CHARS)} characters.` };
+    }
+    answers.push({ questionId, answer });
+  }
+  return { answers };
 }

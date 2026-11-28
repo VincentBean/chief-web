@@ -678,6 +678,7 @@ function session(overrides: Partial<Session>): Session {
     pushedOnly: false,
     recurringTaskId: 'task-1',
     prDescription: null,
+    testInstructions: null,
     feedback: null,
     effort: null,
     claudeAccountId: null,

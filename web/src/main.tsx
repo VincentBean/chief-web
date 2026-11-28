@@ -29,6 +29,7 @@ const Settings = lazy(() => import('./pages/Settings.tsx').then((m) => ({ defaul
 const PullRequests = lazy(() => import('./pages/PullRequests.tsx').then((m) => ({ default: m.PullRequests })));
 const Repositories = lazy(() => import('./pages/Repositories.tsx').then((m) => ({ default: m.Repositories })));
 const Sentry = lazy(() => import('./pages/Sentry.tsx').then((m) => ({ default: m.Sentry })));
+const Plane = lazy(() => import('./pages/Plane.tsx').then((m) => ({ default: m.Plane })));
 const NewSession = lazy(() => import('./pages/NewSession.tsx').then((m) => ({ default: m.NewSession })));
 const Calls = lazy(() => import('./pages/Calls.tsx').then((m) => ({ default: m.Calls })));
 const RecurringTasks = lazy(() => import('./pages/RecurringTasks.tsx').then((m) => ({ default: m.RecurringTasks })));
@@ -50,6 +51,7 @@ const PAGES: Record<string, ComponentType> = {
   '/recurring-tasks/new': RecurringTaskForm,
   '/repositories': Repositories,
   '/sentry': Sentry,
+  '/plane': Plane,
   '/sessions': Sessions,
   '/sessions/new': NewSession,
   '/settings': Settings,

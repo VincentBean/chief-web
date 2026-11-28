@@ -2236,6 +2236,7 @@ class FakeDescriber implements SessionDescriber {
     code: 'ok',
     message: 'The pull request description was written.',
     description: 'Adds a login form and the session it needs.',
+    testInstructions: '1. Open /login.\n2. Sign in. You land on the overview.',
     output: '',
   };
   /** Thrown instead of answering, when set: the failure the pass promises never to have. */
@@ -2289,6 +2290,7 @@ describe('the functional description of a delivery (US-003)', () => {
     const delivered = world.reload();
     assert.equal(delivered.status, 'pr-open');
     assert.equal(delivered.prDescription, 'Adds a login form and the session it needs.');
+    assert.equal(delivered.testInstructions, '1. Open /login.\n2. Sign in. You land on the overview.');
     assert.equal(result, undefined, 'complete() answers nothing; the session carries the outcome');
   });
 
@@ -2302,6 +2304,7 @@ describe('the functional description of a delivery (US-003)', () => {
       code: 'agent_timed_out',
       message: 'The description agent ran out of time before it wrote anything.',
       description: null,
+      testInstructions: null,
       output: '',
     };
 

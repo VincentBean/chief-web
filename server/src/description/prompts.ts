@@ -35,6 +35,21 @@ export const DIFF_END = '----- END UNTRUSTED BRANCH DIFF -----';
  */
 export const CONTAINER_DESCRIPTION_PATH = `${RUNNER_WORKSPACE_DIR}/pr-description.md`;
 
+/**
+ * Where the agent writes how to check the change by hand. A sibling of the
+ * description for the same reasons; Plane posts it on the story when the story
+ * moves to review.
+ */
+export const CONTAINER_TEST_INSTRUCTIONS_PATH = `${RUNNER_WORKSPACE_DIR}/test-instructions.md`;
+
+/** The brevity the test steps are held to. */
+export const MAX_TEST_STEPS = 8;
+export const MAX_TEST_WORDS = 120;
+
+/** How much of each story's acceptance criteria goes into the prompt. */
+const MAX_CRITERIA_PER_STORY = 12;
+const MAX_CRITERION_CHARS = 300;
+
 /** The brevity the prompt asks for, in one place so the test can name it. */
 export const MAX_DESCRIPTION_WORDS = 150;
 
@@ -60,10 +75,20 @@ export interface DescriptionPromptInput {
   readonly featureBranch: string;
   /** Titles of the stories the build finished, as context only. */
   readonly storyTitles: readonly string[];
+  /**
+   * The finished stories' acceptance criteria from the PRD, for the test
+   * steps. Left out or empty, the steps come from the diff alone.
+   */
+  readonly acceptanceCriteria?: readonly StoryCriteria[];
   /** `git diff origin/<target>...<feature>`, already read out of the clone. */
   readonly diff: string;
   /** How long the pass has before it is cut short. */
   readonly timeoutMs: number;
+}
+
+export interface StoryCriteria {
+  readonly title: string;
+  readonly criteria: readonly string[];
 }
 
 /** The whole prompt: what to describe, how to write it, where to put it. */
@@ -97,7 +122,7 @@ ${DIFF_END}
 
 ## What to write
 
-Two sections, with exactly these headings, and nothing else:
+The description is two sections, with exactly these headings, and nothing else:
 
 ### What was made
 
@@ -124,20 +149,40 @@ so a reviewer knows where to start reading.
 - Plain markdown. No title, no heading above \`###\`, no preamble, no closing
   summary and no code fence around the whole thing.
 
+## How to test it (a second file)
+
+Then write short test instructions for the person who will try the change by
+hand before it is merged: what to open, what to do, and what they should see.
+
+- Numbered steps, at most ${String(MAX_TEST_STEPS)}, under ${String(MAX_TEST_WORDS)} words in total. No heading.
+- Start with any setup the diff shows is needed (a new setting, a migration, an
+  environment variable). Do not invent setup.
+- Name the exact page, command, button or field, as the diff names it.
+- End each step that checks something with what the tester should see.
+- If the change cannot be seen by hand (a refactor, a test-only change), write
+  one sentence saying what to check instead.
+- The same language rules apply: short sentences, common words.
+
+${criteriaContext(input.acceptanceCriteria ?? [])}
+
 You have **${minutes(input.timeoutMs)}**. This is a writing task: everything you
 need is in this prompt, so do not go looking through the repository for more.
 
 ## chief-web: what this pass has to leave behind
 
-chief-web reads exactly one thing when you are done: the markdown at
-\`${CONTAINER_DESCRIPTION_PATH}\`. Nothing you say in your reply is read.
+chief-web reads exactly two things when you are done: the markdown at
+\`${CONTAINER_DESCRIPTION_PATH}\` and the steps at
+\`${CONTAINER_TEST_INSTRUCTIONS_PATH}\`. Nothing you say in your reply is read.
 
 1. **Change nothing.** Do not edit a file in the repository, do not commit, do
    not push, do not run \`gh\`, and do not comment on GitHub. You are describing
    a branch, not working on it.
 2. Write \`${CONTAINER_DESCRIPTION_PATH}\` with the two \`###\` sections above and
    nothing around them.
-3. An empty file is a failed pass. The pull request is opened either way, but
+3. Write \`${CONTAINER_TEST_INSTRUCTIONS_PATH}\` with the numbered test steps and
+   nothing around them.
+4. An empty description file is a failed pass. The pull request is opened
+   either way, but
    without your text — so write the description even when the diff is small or
    dull.
 `;
@@ -152,6 +197,35 @@ export function storyContext(titles: readonly string[]): string {
   return ['It finished these stories:', '', ...kept.map((title) => `- ${fence(title)}`)].join(
     '\n',
   );
+}
+
+/**
+ * The acceptance criteria as the agent should read them, or their absence.
+ * They come from the PRD, which a Plane story may have shaped, so they are
+ * context for the steps like the titles are, and bounded.
+ */
+export function criteriaContext(stories: readonly StoryCriteria[]): string {
+  const kept = stories
+    .map((story) => ({
+      title: story.title.trim(),
+      criteria: story.criteria
+        .map((criterion) => criterion.trim())
+        .filter((criterion) => criterion !== '')
+        .slice(0, MAX_CRITERIA_PER_STORY)
+        .map((criterion) => (criterion.length <= MAX_CRITERION_CHARS ? criterion : `${criterion.slice(0, MAX_CRITERION_CHARS)}…`)),
+    }))
+    .filter((story) => story.title !== '' && story.criteria.length > 0);
+  if (kept.length === 0) {
+    return 'No acceptance criteria were recorded, so take the steps from the diff.';
+  }
+  const lines = [
+    'The finished stories asked for this. Use it to choose what to test, but test only what the diff built:',
+    '',
+  ];
+  for (const story of kept) {
+    lines.push(`- ${fence(story.title)}`, ...story.criteria.map((criterion) => `  - ${fence(criterion)}`));
+  }
+  return lines.join('\n');
 }
 
 /**

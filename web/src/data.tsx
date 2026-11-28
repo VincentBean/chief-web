@@ -177,7 +177,11 @@ export function needsAttention(session: Session): boolean {
     session.status === 'deciding' ||
     session.status === 'failed' ||
     session.status === 'waiting' ||
-    session.scheduleMissed
+    session.scheduleMissed ||
+    // A planning draft that waits on the operator's answers, or that stopped (headless planning A5).
+    (session.status === 'pending' &&
+      session.planningDraft !== null &&
+      (session.planningDraft.state === 'questions' || session.planningDraft.state === 'failed' || session.planningDraft.state === 'interrupted'))
   );
 }
 

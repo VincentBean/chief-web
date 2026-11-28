@@ -34,6 +34,7 @@ export {
   getGitIdentity,
   getGithubToken,
   getMaxConcurrentSessions,
+  getPlanningMaxConcurrentDrafts,
   getPlanningModel,
   getPlanningQuestions,
   getPrConflictIntervalMs,
@@ -113,3 +114,4 @@ export {
   type VoiceSettings,
   type VoiceSettingsUpdate,
 } from './service.js';
+export * from './plane.js';

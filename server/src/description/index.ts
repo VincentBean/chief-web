@@ -6,9 +6,11 @@ export {
   MAX_DIFF_BYTES,
   readBranchDiff,
 } from './diff.js';
-export { cleanDescription, MAX_DESCRIPTION_CHARS } from './output.js';
+export { cleanDescription, cleanTestInstructions, MAX_DESCRIPTION_CHARS, MAX_TEST_INSTRUCTIONS_CHARS } from './output.js';
 export {
   CONTAINER_DESCRIPTION_PATH,
+  CONTAINER_TEST_INSTRUCTIONS_PATH,
+  criteriaContext,
   type DescriptionPromptInput,
   descriptionPrompt,
   DIFF_BEGIN,
@@ -16,6 +18,7 @@ export {
   MAX_DESCRIPTION_WORDS,
   MAX_DIFF_CHARS,
   storyContext,
+  type StoryCriteria,
   truncateDiff,
 } from './prompts.js';
 export {

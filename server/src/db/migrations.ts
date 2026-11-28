@@ -1476,6 +1476,94 @@ export const MIGRATIONS: readonly Migration[] = [
          AND (SELECT COUNT(*) FROM claude_accounts) = 1;
     `,
   },
+  {
+    id: '0037_planning_drafts',
+    sql: `
+      -- A headless planning draft (headless planning A1): one per session, the
+      -- planner's own Claude session id so every round resumes the same
+      -- conversation, and where the draft stands. Unlike \`decisions\`, which
+      -- dies with the build process that asked, these outlive a restart: a
+      -- draft left \`drafting\` by one is marked \`interrupted\` on boot.
+      CREATE TABLE planning_drafts (
+        session_id        TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+        claude_session_id TEXT,
+        state             TEXT NOT NULL CHECK (state IN
+                            ('queued', 'drafting', 'questions', 'done', 'failed', 'interrupted', 'held')),
+        round             INTEGER NOT NULL DEFAULT 0,
+        -- What the next run is to be told: the first prompt, the answers to a
+        -- round, or the operator's change request. Kept so a retry after an
+        -- interruption or a hold sends exactly what was meant.
+        pending_prompt    TEXT,
+        -- What the draft was started from, so a conversation the runner can no
+        -- longer resume (a different Claude account's container) can be begun
+        -- again on top of the PRD already written.
+        context           TEXT,
+        brief_path        TEXT,
+        last_error        TEXT,
+        started_at        TEXT NOT NULL,
+        updated_at        TEXT NOT NULL
+      );
+      CREATE INDEX idx_planning_drafts_state ON planning_drafts(state);
+
+      -- The questions a draft left open, one round at a time.
+      CREATE TABLE planning_questions (
+        id             TEXT PRIMARY KEY,
+        session_id     TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+        round          INTEGER NOT NULL,
+        position       INTEGER NOT NULL,
+        question       TEXT NOT NULL,
+        context        TEXT,
+        options        TEXT,
+        recommendation TEXT,
+        status         TEXT NOT NULL CHECK (status IN ('open', 'answered', 'dismissed')),
+        answer         TEXT,
+        asked_at       TEXT NOT NULL,
+        answered_at    TEXT
+      );
+      CREATE INDEX idx_planning_questions_session ON planning_questions(session_id, round, position);
+
+      -- Plane work items chief-web picked up (Plane B3). One row per work item,
+      -- inserted before anything else is done with it, so a story is picked up
+      -- once however many ticks see it in the pick-up state. The write-backs to
+      -- Plane are flags, so a failed call is a retry on the next tick.
+      --
+      -- A future migration that rebuilds \`sessions\` must set this table's
+      -- session links aside and restore them, as 0029 does for sentry_issues:
+      -- ON DELETE SET NULL would otherwise clear every one of them.
+      CREATE TABLE plane_issues (
+        id                   TEXT PRIMARY KEY,
+        work_item_id         TEXT NOT NULL UNIQUE,
+        project_id           TEXT NOT NULL,
+        ref                  TEXT NOT NULL,
+        title                TEXT NOT NULL,
+        url                  TEXT,
+        session_id           TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+        session_name         TEXT,
+        picked_at            TEXT NOT NULL,
+        in_progress_synced   INTEGER NOT NULL DEFAULT 0,
+        review_synced        INTEGER NOT NULL DEFAULT 0,
+        ended_comment_owed   TEXT,
+        ended_comment_posted INTEGER NOT NULL DEFAULT 0,
+        last_error           TEXT,
+        attempts             INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE INDEX idx_plane_issues_session ON plane_issues(session_id);
+    `,
+  },
+  {
+    id: '0038_test_instructions',
+    sql: `
+      -- How to check the change by hand, written by the description pass next
+      -- to the pull request description and kept on the session the same way,
+      -- so a retried delivery reuses it. Plane posts it on the story when the
+      -- story moves to review; the flag makes that comment a retry like the
+      -- other write-backs.
+      ALTER TABLE sessions ADD COLUMN test_instructions TEXT;
+      ALTER TABLE plane_issues ADD COLUMN review_comment_posted INTEGER NOT NULL DEFAULT 0;
+      -- A story already in review is not told again.
+      UPDATE plane_issues SET review_comment_posted = review_synced;
+    `,
+  },
 ];
 
 /**

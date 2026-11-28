@@ -104,6 +104,11 @@ export interface SessionAgentRegistryDeps {
    */
   readonly planning?: () => { isTerminalRunning(sessionId: string): boolean } | null;
   /**
+   * The headless planning drafts (headless planning A2): a voice agent never
+   * plans beside a draft that is queued or running. A thunk for the same reason.
+   */
+  readonly drafts?: () => { isDrafting(sessionId: string): boolean } | null;
+  /**
    * The session browsers (voice feedback US-012): an agent that is stopped or
    * reaped takes its session's browser with it. A thunk for the same reason.
    */
@@ -236,6 +241,9 @@ export class SessionAgentRegistry {
     }
     if (this.deps.planning?.()?.isTerminalRunning(session.id) === true) {
       throw new SessionAgentError(409, 'session_in_planning_terminal', `The planning terminal is open for ${session.name}.`);
+    }
+    if (this.deps.drafts?.()?.isDrafting(session.id) === true) {
+      throw new SessionAgentError(409, 'session_drafting', `Claude is drafting the plan for ${session.name} headlessly.`);
     }
     return session;
   }

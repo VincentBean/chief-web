@@ -31,6 +31,21 @@ import {
 const PASSWORD = 'correct horse battery staple';
 const TOKEN = 'ghp_exampleTokenValue1234';
 
+/** The Plane block of a fresh install (Plane B1). */
+const PLANE_DEFAULTS = {
+  token: { configured: false, last4: null },
+  baseUrl: 'https://api.plane.so/api/v1/',
+  workspaceSlug: null,
+  projectId: null,
+  pickupStateId: null,
+  inProgressStateId: null,
+  reviewStateId: null,
+  repositoryId: null,
+  pollIntervalMinutes: 5,
+  picksPerTick: 1,
+  enabled: false,
+};
+
 /** What the stub GitHub API answers with on the next `GET /user`. */
 let githubReply: { status: number; body: unknown } = { status: 200, body: { login: 'octocat' } };
 let githubAuthHeader: string | undefined;
@@ -345,6 +360,7 @@ describe('settings api', () => {
       defaultClaudeAccountId: null,
       prAutomationClaudeAccountId: null,
       sentryClaudeAccountId: null,
+      plane: PLANE_DEFAULTS,
     });
   });
 
@@ -377,6 +393,7 @@ describe('settings api', () => {
       defaultClaudeAccountId: null,
       prAutomationClaudeAccountId: null,
       sentryClaudeAccountId: null,
+      plane: PLANE_DEFAULTS,
     });
   });
 
@@ -426,6 +443,7 @@ describe('settings api', () => {
       defaultClaudeAccountId: null,
       prAutomationClaudeAccountId: null,
       sentryClaudeAccountId: null,
+      plane: PLANE_DEFAULTS,
     });
   });
 
@@ -459,6 +477,7 @@ describe('settings api', () => {
       defaultClaudeAccountId: null,
       prAutomationClaudeAccountId: null,
       sentryClaudeAccountId: null,
+      plane: PLANE_DEFAULTS,
     });
   });
 

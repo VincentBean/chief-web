@@ -28,6 +28,21 @@ export function cleanDescription(raw: string): string | null {
     : `${text.slice(0, MAX_DESCRIPTION_CHARS).trimEnd()}…`;
 }
 
+/** How much of the test steps is kept; a Plane comment, not a test plan. */
+export const MAX_TEST_INSTRUCTIONS_CHARS = 2000;
+
+/**
+ * The test steps as Plane can carry them, or `null` when the agent left none.
+ * Cleaned like the description, and capped lower.
+ */
+export function cleanTestInstructions(raw: string): string | null {
+  const text = cleanDescription(raw);
+  if (text === null) return null;
+  return text.length <= MAX_TEST_INSTRUCTIONS_CHARS
+    ? text
+    : `${text.slice(0, MAX_TEST_INSTRUCTIONS_CHARS).trimEnd()}…`;
+}
+
 /** A line the agent's log put there — `[claude] finished (12.3s, 4 turns)`. */
 function isLogLine(line: string): boolean {
   return /^\[(claude|tool|ok|failed)\]/.test(line.trimStart());

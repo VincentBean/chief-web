@@ -82,7 +82,10 @@ export class DescriptionStep {
       return null;
     }
 
-    updateSession(this.db, session.id, { prDescription: result.description });
+    updateSession(this.db, session.id, {
+      prDescription: result.description,
+      testInstructions: result.testInstructions,
+    });
     return result.description;
   }
 }
