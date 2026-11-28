@@ -1161,6 +1161,12 @@ function PlanningDraftPanel({
         </>
       }
     >
+      {draft.summary !== null && (
+        <section className="draft-summary" aria-label="What will get built">
+          <h3 className="draft-summary__title">What will get built</h3>
+          <p className="draft-summary__text">{draft.summary}</p>
+        </section>
+      )}
       {draft.state === 'queued' && (
         <p className="muted">Every planning slot is taken, so this draft waits for one. It starts on its own.</p>
       )}

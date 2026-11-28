@@ -4,6 +4,7 @@ export {
   readPrdDocument,
   readPrdStatus,
 } from './file.js';
+export { MAX_PRD_SUMMARY_CHARS, prdSummary } from './summary.js';
 export { agentLogPathFor, PRD_ROOT, prdDirFor, prdPathFor, progressPathFor, screenshotsDirFor } from './location.js';
 export {
   type ParsedPrd,

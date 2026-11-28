@@ -203,6 +203,25 @@ describe('headless planning drafts (headless planning A2)', () => {
     assert.equal(open.length, 1);
     assert.equal(open[0]?.recommendation, 'A. Yes, after five tries');
     assert.equal(drafts.view(session.id)?.questions.length, 1);
+    assert.equal(drafts.view(session.id)?.summary, null);
+  });
+
+  it('shows the PRD’s TL;DR, read afresh as the PRD changes', async () => {
+    clone();
+    const withSummary = (text: string) =>
+      `# PRD: Login\n\n## TL;DR\n\n${text}\n\n## Introduction\n\nA form.\n\n### US-001: Add the form\n**Status:** todo\n\n- [ ] Ships\n`;
+    runner.turns.push({ result: QUESTIONS, prd: withSummary('A login form on the home page.'), sessionId: 'claude-abc' });
+    drafts.begin(session.id);
+    await settle();
+    assert.equal(drafts.view(session.id)?.summary, 'A login form on the home page.');
+
+    const [question] = listOpenPlanningQuestions(db, session.id);
+    assert.ok(question);
+    runner.turns.push({ result: '{"questions": []}', prd: withSummary('A login form that locks after five tries.'), sessionId: 'claude-abc' });
+    drafts.answer(session.id, [{ questionId: question.id, answer: 'A. Yes, after five tries' }]);
+    await settle();
+    assert.equal(drafts.view(session.id)?.summary, 'A login form that locks after five tries.');
+    assert.match(runner.invocations[1]?.prompt ?? '', /## TL;DR/);
   });
 
   it('resumes the same conversation with the answers, and is done when nothing is open', async () => {

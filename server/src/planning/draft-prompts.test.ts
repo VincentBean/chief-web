@@ -21,6 +21,7 @@ describe('headless planning prompts (headless planning A3)', () => {
     assert.match(prompt, /\/workspace\/repo\/\.chief\/prds\/add-login\/prd\.md/);
     assert.match(prompt, /> \*\*Assumption:\*\*/);
     assert.match(prompt, /\{"questions": \[\]\}/);
+    assert.match(prompt, /## TL;DR/);
     assert.doesNotMatch(prompt, /story brief/);
   });
 

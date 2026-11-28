@@ -314,6 +314,12 @@ and marking each such assumption in the PRD. Then it comes back with only the
 questions it could not settle, at most six, each with two to four options.
 An optional description fills the same slot as **Start planning**'s.
 
+The PRD opens with a `## TL;DR`: two to four plain sentences on what will be
+built. The draft panel shows it at the top, under **What will get built**, so
+you know what the questions are about before you answer them. Claude keeps it
+up to date every round, and the panel reads it from the PRD each time, so an
+edit made in the planning terminal shows too.
+
 The questions appear as cards on the session page, with the recommendation
 preselected. Pick another option or write your own answer, add an optional
 note, and press **Send answers**; **Use all recommendations** accepts them all.

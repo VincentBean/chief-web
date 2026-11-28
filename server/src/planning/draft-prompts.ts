@@ -80,7 +80,8 @@ export function answersPrompt(answers: readonly AnsweredQuestion[], note?: strin
     ...(extra === null ? [] : ['', 'They added:', '<note>', extra, '</note>']),
     '',
     'Update the PRD to follow these answers. Remove every assumption they settle, keep the ones still',
-    'open, and change any story the answers affect. Then end your reply with the questions JSON again,',
+    'open, and change any story the answers affect. Keep the `## TL;DR` at the top true to the PRD as',
+    'it now stands. Then end your reply with the questions JSON again,',
     'exactly as before: only what is still genuinely open, and `{"questions": []}` when nothing is.',
   ].join('\n');
 }
@@ -93,7 +94,8 @@ export function revisePrompt(note: string): string {
     (cleanNote(note) ?? '').trim(),
     '</note>',
     '',
-    'Update the PRD accordingly, keeping chief-web’s story format. Then end your reply with the',
+    'Update the PRD accordingly, keeping chief-web’s story format and keeping the `## TL;DR` at the',
+    'top true to the changed PRD. Then end your reply with the',
     'questions JSON again, exactly as before: `{"questions": []}` when nothing is left open.',
   ].join('\n');
 }
@@ -219,6 +221,9 @@ work, so do not ask questions in your reply and do not wait for an answer.
 2. Write the complete PRD to \`${prd}\` now. Wherever something is still open, go with the option
    you would recommend and mark it in the PRD with a line starting \`> **Assumption:**\` next to
    the story it affects, so the operator can see what rests on it.
+   Right after the PRD's title, write a \`## TL;DR\` section: two to four short sentences in plain
+   words saying what will be built and what changes for the people who use it. No story ids, no
+   file names, no assumptions. The operator reads it first, before your questions.
 3. End your reply with exactly one JSON object, and nothing after it, listing the open questions:
 
 \`\`\`json

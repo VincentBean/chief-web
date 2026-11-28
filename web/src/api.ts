@@ -1115,6 +1115,8 @@ export interface PlanningDraft {
   updatedAt: string;
   /** Open questions, and the history of answered and dismissed ones. */
   questions: PlanningQuestion[];
+  /** The PRD's `## TL;DR`: what will be built, in a few sentences; `null` without one. */
+  summary: string | null;
 }
 
 /** "Draft it for me": a headless Claude researches and writes the PRD, then lists what it could not decide. */

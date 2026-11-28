@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+
 import type { AgentResult, AgentRunner } from '../build/runner.js';
 import type { Config } from '../config.js';
 import {
@@ -21,7 +23,7 @@ import {
 } from '../db/index.js';
 import { isUsageLimitRefusal } from '../limits/detect.js';
 import { logger } from '../lib/logger.js';
-import { prdPathFor, readPrdStatus } from '../prd/index.js';
+import { prdPathFor, prdSummary, readPrdStatus } from '../prd/index.js';
 import { isCloned, type SessionContainers, sessionPrdFile } from '../sessions/index.js';
 import {
   effortFor,
@@ -99,6 +101,8 @@ export interface PlanningDraftView {
   readonly updatedAt: string;
   /** Every question of the draft: the open ones, and the history of the others. */
   readonly questions: readonly PlanningQuestion[];
+  /** The PRD's `## TL;DR`: what will be built, in a few sentences. `null` without one. */
+  readonly summary: string | null;
 }
 
 export interface StartDraftInput {
@@ -193,7 +197,19 @@ export class PlanningDraftService {
       startedAt: draft.startedAt,
       updatedAt: draft.updatedAt,
       questions: listPlanningQuestions(this.db, sessionId),
+      summary: this.summary(sessionId),
     };
+  }
+
+  /** Read off the PRD on every view, so it follows the PRD however it changes. */
+  private summary(sessionId: string): string | null {
+    const session = getSession(this.db, sessionId);
+    if (session === null) return null;
+    try {
+      return prdSummary(fs.readFileSync(sessionPrdFile(this.config, session), 'utf8'));
+    } catch {
+      return null;
+    }
   }
 
   /** Starts a session's draft over from the beginning. */
