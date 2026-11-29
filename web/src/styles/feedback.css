@@ -38,6 +38,15 @@
     --badge-color: var(--color-status-neutral);
   }
 
+  /* A badge that is also a link, such as a session's Plane story. */
+  .badge--link {
+    text-decoration: none;
+  }
+
+  .badge--link:hover {
+    background-color: --alpha(var(--badge-color) / 20%);
+  }
+
   .badge--ready {
     --badge-color: var(--color-status-ready);
   }

@@ -12,15 +12,19 @@ import {
   type FailureStage,
   featureBranchFor,
   getClaudeAccount,
+  findPlaneIssueBySession,
+  getPlanningDraft,
   getQueuedBuild,
   getRecurringTask,
   getRepository,
   getSession,
   isScheduleMissed,
   isValidSessionName,
+  listOpenPlanningQuestions,
   listSessions,
   listStories,
   nowIso,
+  type PlanningDraftState,
   type PrTargetBranch,
   removeQueuedBuild,
   type Session,
@@ -99,6 +103,16 @@ export interface SessionLifecycle {
    * of waiting for the next poll.
    */
   readonly scheduler?: { fire(sessionId: string): Promise<boolean> };
+  /**
+   * Headless planning drafts (headless planning A2): a session is not marked
+   * ready under a planner that is still writing its PRD, and deleting one
+   * stops the planner first. A thunk-free seam for the same reason as the
+   * others above.
+   */
+  readonly drafts?: {
+    isDrafting(sessionId: string): boolean;
+    cancel(sessionId: string): Promise<unknown>;
+  };
 }
 
 /** A session as the API returns it. */
@@ -119,6 +133,13 @@ export interface SessionView {
    * ready starts it there and then.
    */
   readonly scheduleMissed: boolean;
+  /**
+   * Where the session's headless planning draft stands (headless planning
+   * A5), for the list's "N questions" badge; `null` when it has none.
+   */
+  readonly planningDraft: { readonly state: PlanningDraftState; readonly openQuestions: number } | null;
+  /** The Plane story this session was picked up from (Plane B5); null for any other session. */
+  readonly plane: { readonly ref: string; readonly url: string | null } | null;
   /** UTC ISO time the session joined the unified build queue (US-001). */
   readonly queuedAt: string | null;
   /**
@@ -536,6 +557,13 @@ export class SessionService {
         `Only a pending session can be marked ready; "${session.name}" is ${session.status}.`,
       );
     }
+    if (this.lifecycle.drafts?.isDrafting(session.id) === true) {
+      throw new SessionError(
+        409,
+        'session_drafting',
+        `Claude is still drafting the plan for "${session.name}". Wait for it to finish first.`,
+      );
+    }
 
     const document = readPrdDocument(this.prdFile(session), prdPathFor(session.name));
     if (!document.status.exists) {
@@ -832,6 +860,17 @@ export class SessionService {
       }
     }
 
+    if (this.lifecycle.drafts !== undefined) {
+      try {
+        await this.lifecycle.drafts.cancel(session.id);
+      } catch (cause) {
+        logger.warn('could not stop the planning draft of a session being deleted', {
+          session: session.id,
+          error: describe(cause),
+        });
+      }
+    }
+
     if (this.lifecycle.planning !== undefined) {
       try {
         await this.lifecycle.planning.stop(session.id);
@@ -1002,6 +1041,20 @@ export class SessionService {
     }
   }
 
+  private draftSummary(sessionId: string): SessionView['planningDraft'] {
+    const draft = getPlanningDraft(this.db, sessionId);
+    if (draft === null) return null;
+    return {
+      state: draft.state,
+      openQuestions: draft.state === 'questions' ? listOpenPlanningQuestions(this.db, sessionId).length : 0,
+    };
+  }
+
+  private planeRef(sessionId: string): SessionView['plane'] {
+    const issue = findPlaneIssueBySession(this.db, sessionId);
+    return issue === null ? null : { ref: issue.ref, url: issue.url };
+  }
+
   private toView(session: Session, pinnedDefault = this.pinnedDefaultAccountId()): SessionView {
     const pinned = session.claudeAccountId ?? pinnedDefault;
     const repository = getRepository(this.db, session.repositoryId);
@@ -1016,6 +1069,8 @@ export class SessionService {
       prTargetBranch: session.prTargetBranch,
       scheduledStartAt: session.scheduledStartAt,
       scheduleMissed: isScheduleMissed(session),
+      planningDraft: this.draftSummary(session.id),
+      plane: this.planeRef(session.id),
       queuedAt: getQueuedBuild(this.db, 'session', session.id)?.queuedAt ?? null,
       queuePosition: buildQueuePosition(this.db, 'session', session.id),
       containerId: session.containerId,

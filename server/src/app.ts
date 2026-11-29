@@ -38,7 +38,12 @@ import { createDescriptionService } from './description/index.js';
 import { DockerApi } from './docker/index.js';
 import { UsageLimitHold } from './limits/index.js';
 import { createSessionOrchestrator, HostPaths } from './orchestrator/index.js';
-import { createPlanningService, type PlanningService } from './planning/index.js';
+import {
+  createPlanningDraftService,
+  createPlanningService,
+  type PlanningDraftService,
+  type PlanningService,
+} from './planning/index.js';
 import { createRetryService } from './recovery/index.js';
 import { createReviewService, GithubReviewPublisher } from './review/index.js';
 import { createAgentTokenRouter } from './routes/agent-token.js';
@@ -73,6 +78,8 @@ import { createRecurringTasksRouter } from './routes/recurring-tasks.js';
 import { createRepositoriesRouter } from './routes/repositories.js';
 import { createRetryRouter } from './routes/retry.js';
 import { createSentryRouter } from './routes/sentry.js';
+import { createPlaneRouter } from './routes/plane.js';
+import { createPlaneSync, type PlaneSyncService } from './plane/sync.js';
 import { createSessionsRouter } from './routes/sessions.js';
 import { createSettingsRouter } from './routes/settings.js';
 import { createVoice, VoiceEventBus, type VoiceServiceDeps } from './voice/index.js';
@@ -152,6 +159,11 @@ export interface AppDependencies {
    */
   readonly planning?: PlanningService;
   /**
+   * Headless planning drafts (headless planning A2). Defaults to a service on
+   * the shared orchestrator, runner and usage-limit hold.
+   */
+  readonly planningDrafts?: PlanningDraftService;
+  /**
    * The Ralph loop (US-013). Defaults to a service that execs `claude -p` in
    * the session container; tests pass one built on a mocked agent runner.
    */
@@ -197,6 +209,12 @@ export interface AppDependencies {
    * stubs, because the real one clones the repository.
    */
   readonly sentryFixer?: SentryFixer;
+  /**
+   * The Plane poller (Plane B4). Defaults to one on the real Plane client and
+   * session service; tests pass one built on a stub gateway, because the real
+   * one clones the repository and calls Plane.
+   */
+  readonly planeSync?: PlaneSyncService;
   /**
    * The WebSocket gateway `index.ts` attaches to the HTTP server. Features
    * built here register their socket routes on it (voice US-007: the call
@@ -281,6 +299,7 @@ export function createApp(
     deps.claude ??
     createClaudeService(config, db, terminals, hostPaths, deps.runCommand, claudeUsage);
   api.use(createClaudeRouter(claude));
+  claude.start();
 
   // Mounted ahead of the sessions router so creating a session — and retrying
   // its setup, which spawns the same container — is blocked, with a reason,
@@ -291,6 +310,12 @@ export function createApp(
   // Planning *is* an interactive `claude`, so it is blocked by the same guard;
   // so is a build, which is a headless one.
   api.post('/sessions/:id/planning', guard);
+  // Every step of a headless draft starts a `claude -p`, answering included:
+  // unlike a build's decision, nothing is left running to take the answer.
+  api.post('/sessions/:id/planning/draft', guard);
+  api.post('/sessions/:id/planning/draft/retry', guard);
+  api.post('/sessions/:id/planning/answers', guard);
+  api.post('/sessions/:id/planning/revise', guard);
   api.post('/sessions/:id/build', guard);
   // Answering a question is deliberately *not* guarded (decisions US-006): it
   // starts no agent at all — it unblocks one that is already running — and
@@ -332,6 +357,7 @@ export function createApp(
     containers: orchestrator,
     hold,
     planning: (): PlanningService => planning,
+    drafts: (): PlanningDraftService => drafts,
     // Stopping or reaping an agent stops its session's browser (voice feedback US-012).
     browsers: (): BrowserService => browsers,
   });
@@ -343,6 +369,19 @@ export function createApp(
       // is built further down; nothing starts a terminal before it exists.
       stop: (sessionId) => voice.service.handOverToTerminal(sessionId),
     });
+  // The headless planner (headless planning A2): a one-shot `claude` per
+  // round in the session's own container, locked against the terminal and the
+  // voice agent both ways. A draft a restart cut off is marked interrupted
+  // first, so the pump below never mistakes it for one still running.
+  const drafts: PlanningDraftService =
+    deps.planningDrafts ??
+    createPlanningDraftService(config, db, orchestrator, createAgentRunner(exec), hold, {
+      planning: () => planning,
+      voice: () => ({ isAlive: (sessionId: string) => sessionAgents.isAlive(sessionId) }),
+    });
+  planning.setDrafts(drafts);
+  drafts.reconcile();
+  drafts.start();
   // Assigned further down: the review chains into this solver (US-011), and the
   // solver needs the build loop's slot cap, which in turn needs the delivery.
   // The thunk below is what breaks that circle — nothing reads it until a
@@ -471,6 +510,7 @@ export function createApp(
       builds,
       planning,
       scheduler,
+      drafts,
     },
     events,
   );
@@ -486,6 +526,12 @@ export function createApp(
   const sentrySync =
     deps.sentrySync ?? createSentrySync(db, undefined, sentryClassifier, sentryCompleter);
   sentrySync.start();
+  // The Plane poller (Plane B4): every story in the pick-up state becomes a
+  // session with a headless planning draft, and Plane is told when the story
+  // is in progress, in review, or has stopped. Idle until a token and a
+  // workspace are saved.
+  const planeSync = deps.planeSync ?? createPlaneSync(config, db, sessions, () => drafts);
+  planeSync.start();
   // Pull request feedback (US-021). It shares the build loop's slot cap, and
   // since US-004 its queue as well: a pass asked for while every slot is taken
   // waits its turn instead of being refused, whether an operator asked for it
@@ -544,8 +590,9 @@ export function createApp(
   // rather than beside the settings router so it sits next to the pipeline it
   // reports on.
   api.use(createSentryRouter(db, sentryFixer));
+  api.use(createPlaneRouter(db, planeSync));
   api.use(createSessionsRouter(sessions));
-  api.use(createPlanningRouter(planning, db));
+  api.use(createPlanningRouter(planning, db, drafts));
   api.use(createDeliveryRouter(delivery));
   api.use(createBuildRouter(builds));
   // Claude's usage-limit hold (US-002) and the "Resume now" that ends it early

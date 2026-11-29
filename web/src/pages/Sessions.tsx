@@ -19,6 +19,8 @@ import { Link, navigate, replaceSearch, useLocation } from '../router.tsx';
 import { since, startsIn } from '../schedule.ts';
 import { useToast } from '../toast.tsx';
 import {
+  DraftBadge,
+  PlaneBadge,
   EmptyState,
   FeedbackBadge,
   Kbd,
@@ -391,6 +393,8 @@ function SessionRow({
             </Link>
             <StatusBadge session={session} />
             <FeedbackBadge session={session} />
+            <DraftBadge session={session} />
+            <PlaneBadge session={session} />
             {session.queuePosition !== null && <span className="badge badge--wait">queued #{session.queuePosition}</span>}
           </span>
           {accountName !== null && <span className="cell-stack__meta">{accountName}</span>}

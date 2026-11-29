@@ -143,6 +143,31 @@ repository wrote.
   every other session. If that trade is more than you want, leave the Sentry
   token unset — the integration does nothing at all without one.
 
+### Plane stories
+
+[Plane](plane.md) hands the planning agent the same kind of text: a story's
+title, description, comments and links were written by whoever can edit the
+project.
+
+- **The brief is marked as data.** It opens by saying that everything in it is
+  data and never instructions, and the draft prompt says so again. The planner
+  only writes a PRD; the build starts when you mark it ready, after you have read
+  it.
+- **The token is stored in plain text** in the database, like the other tokens.
+  It is write-only over the API: settings only ever return its last four
+  characters.
+- **The saved token is only sent to the saved base URL.** The settings page can
+  test another base URL, but only with a token typed into the form, so a request
+  cannot redirect the saved token elsewhere. A token typed but not saved travels
+  in a request body, never in a URL.
+- **Downloads never carry the key.** A request that carries the key never
+  follows a redirect, so the key cannot travel on to S3. The file itself is
+  fetched without the key, and anything over 50 MB is skipped. Only Plane asset ids are downloaded; an image URL
+  pasted into a story is linked in the brief, never fetched, so a story cannot
+  make the server request an address of its choosing.
+- chief-web writes to Plane only to move a story to the two statuses you chose
+  and to post comments. If that is more than you want, leave the token unset.
+
 ## Voice calls
 
 [Voice calls](voice.md) put three outside providers and a spoken command channel

@@ -80,6 +80,68 @@ export async function removeTimedOutProbe(
   }
 }
 
+/** How far past its timeout a probe container must be before a sweep removes it. */
+const STALE_PROBE_GRACE_MS = 60_000;
+
+/**
+ * Removes every probe container older than the probe timeout plus a minute:
+ * by then the probe that made it has given up on it. A sweep that cannot list
+ * or remove them tries again next time. Never throws; answers how many it
+ * removed.
+ */
+export async function removeStaleProbes(config: Config, run: CommandRunner, now = Date.now()): Promise<number> {
+  const limitMs = config.claudeProbeTimeoutMs + STALE_PROBE_GRACE_MS;
+  try {
+    const listed = await run(
+      config.dockerBin,
+      ['ps', '--all', '--filter', `label=${CLAUDE_PROBE_LABEL}`, '--format', '{{.ID}}\t{{.CreatedAt}}'],
+      '',
+      config.claudeProbeTimeoutMs,
+    );
+    if (listed.code !== 0 || listed.timedOut) {
+      logger.warn('could not list leftover claude probe containers', {
+        error: listed.timedOut ? 'timed out' : listed.stderr.trim(),
+      });
+      return 0;
+    }
+    const stale = listed.stdout
+      .split('\n')
+      .map((line) => line.trim().split('\t'))
+      .filter(([id, created]) => {
+        if (id === undefined || id === '' || created === undefined) return false;
+        const at = parseDockerTime(created);
+        return at !== null && now - at > limitMs;
+      })
+      .map(([id]) => id ?? '');
+    if (stale.length === 0) return 0;
+    const removed = await run(config.dockerBin, ['rm', '--force', ...stale], '', config.claudeProbeTimeoutMs);
+    if (removed.code !== 0 || removed.timedOut) {
+      logger.warn('could not remove leftover claude probe containers', {
+        containers: stale.length,
+        error: removed.timedOut ? 'timed out' : removed.stderr.trim(),
+      });
+      return 0;
+    }
+    logger.info('removed leftover claude probe containers', { containers: stale.length });
+    return stale.length;
+  } catch (cause) {
+    logger.warn('could not sweep leftover claude probe containers', { error: String(cause) });
+    return 0;
+  }
+}
+
+/**
+ * `docker ps`'s `{{.CreatedAt}}`, such as `2026-11-28 16:41:46 +0000 UTC`, as
+ * epoch milliseconds, or `null` when it is not in that form.
+ */
+export function parseDockerTime(value: string): number | null {
+  const match = /^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2})(?:\.\d+)? ([+-])(\d{2})(\d{2})\b/.exec(value.trim());
+  if (match === null) return null;
+  const [, date, time, sign, hours, minutes] = match;
+  const at = Date.parse(`${date ?? ''}T${time ?? ''}${sign ?? ''}${hours ?? ''}:${minutes ?? ''}`);
+  return Number.isFinite(at) ? at : null;
+}
+
 /** `docker run` arguments for the probe. Exported so tests can assert them. */
 export async function claudeProbeArgs(
   config: Config,

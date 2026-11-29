@@ -6,12 +6,18 @@ import type { Config } from '../config.js';
 import type { Database, Session, Story } from '../db/index.js';
 import { logger } from '../lib/logger.js';
 import { isUsageLimitRefusal } from '../limits/index.js';
-import { sessionWorkspaceDir } from '../orchestrator/index.js';
+import { sessionRepoDir, sessionWorkspaceDir } from '../orchestrator/index.js';
+import { prdPathFor, readPrdDocument } from '../prd/index.js';
 import type { SessionContainers, SessionExecutor } from '../sessions/index.js';
 import { getAgentTimeoutMs } from '../settings/index.js';
 import { readBranchDiff } from './diff.js';
-import { cleanDescription } from './output.js';
-import { CONTAINER_DESCRIPTION_PATH, descriptionPrompt } from './prompts.js';
+import { cleanDescription, cleanTestInstructions } from './output.js';
+import {
+  CONTAINER_DESCRIPTION_PATH,
+  CONTAINER_TEST_INSTRUCTIONS_PATH,
+  descriptionPrompt,
+  type StoryCriteria,
+} from './prompts.js';
 
 /**
  * One headless pass that writes the functional description of a session's
@@ -48,6 +54,11 @@ export interface DescriptionResult {
   readonly message: string;
   /** The markdown, or `null` whenever `ok` is false. */
   readonly description: string | null;
+  /**
+   * The numbered steps for testing the change by hand, or `null` when the
+   * agent wrote none. Only ever set alongside a description.
+   */
+  readonly testInstructions: string | null;
   /** The tail of the agent's output, for the failure the operator reads. */
   readonly output: string;
 }
@@ -65,6 +76,8 @@ export interface DescriptionSubject {
   readonly featureBranch: string;
   /** Titles of the finished stories, given to the agent as context. */
   readonly storyTitles: readonly string[];
+  /** The finished stories' acceptance criteria, for the test steps. */
+  readonly acceptanceCriteria?: readonly StoryCriteria[];
 }
 
 /**
@@ -116,7 +129,22 @@ export class DescriptionService {
       targetBranch: session.prTargetBranch,
       featureBranch: session.featureBranch,
       storyTitles: doneStoryTitles(stories),
+      acceptanceCriteria: this.doneStoryCriteria(session, stories),
     });
+  }
+
+  /**
+   * The acceptance criteria of the finished stories, read from the PRD in the
+   * clone. Empty when the PRD cannot be read: the steps then come from the diff.
+   */
+  private doneStoryCriteria(session: Session, stories: readonly Story[]): StoryCriteria[] {
+    const done = new Set(stories.filter((story) => story.status === 'done').map((story) => story.storyId));
+    const file = path.join(sessionRepoDir(this.config, session.id), prdPathFor(session.name));
+    const parsed = readPrdDocument(file, prdPathFor(session.name)).parsed;
+    if (parsed === null) return [];
+    return parsed.stories
+      .filter((story) => done.has(story.id))
+      .map((story) => ({ title: story.title, criteria: story.acceptanceCriteria.map((criterion) => criterion.text) }));
   }
 
   /** The pass itself, in a container the caller already has. */
@@ -147,6 +175,7 @@ export class DescriptionService {
         targetBranch: subject.targetBranch,
         featureBranch: subject.featureBranch,
         storyTitles: subject.storyTitles,
+        acceptanceCriteria: subject.acceptanceCriteria ?? [],
         diff: diff.diff,
         timeoutMs,
       }),
@@ -192,10 +221,16 @@ export class DescriptionService {
       });
     }
 
+    // Only the file: unlike the description there is no reply to fall back
+    // on, because the reply is the description's fallback.
+    const steps = this.readFile(id, CONTAINER_TEST_INSTRUCTIONS_PATH);
+    const testInstructions = steps === null ? null : cleanTestInstructions(steps);
+
     logger.info('pull request description written', {
       session: id,
       name,
       words: description.split(/\s+/).filter((word) => word !== '').length,
+      testInstructions: testInstructions !== null,
     });
 
     return {
@@ -204,6 +239,7 @@ export class DescriptionService {
       code: 'ok',
       message: 'The pull request description was written.',
       description,
+      testInstructions,
       output: result.output,
     };
   }
@@ -224,12 +260,9 @@ export class DescriptionService {
     }
   }
 
-  /** Where the description lands on the host; the volume's side of the file. */
-  private descriptionPath(sessionId: string): string {
-    return path.join(
-      sessionWorkspaceDir(this.config, sessionId),
-      path.basename(CONTAINER_DESCRIPTION_PATH),
-    );
+  /** Where a file the agent writes lands on the host; the volume's side of it. */
+  private hostPath(sessionId: string, containerPath: string): string {
+    return path.join(sessionWorkspaceDir(this.config, sessionId), path.basename(containerPath));
   }
 
   /**
@@ -240,7 +273,8 @@ export class DescriptionService {
    */
   private clearDescription(sessionId: string): void {
     try {
-      fs.rmSync(this.descriptionPath(sessionId), { force: true });
+      fs.rmSync(this.hostPath(sessionId, CONTAINER_DESCRIPTION_PATH), { force: true });
+      fs.rmSync(this.hostPath(sessionId, CONTAINER_TEST_INSTRUCTIONS_PATH), { force: true });
     } catch (cause) {
       logger.warn('could not clear the previous pull request description', {
         session: sessionId,
@@ -251,8 +285,12 @@ export class DescriptionService {
 
   /** The agent's markdown, read off the data volume rather than through an exec. */
   private readDescription(sessionId: string): string | null {
+    return this.readFile(sessionId, CONTAINER_DESCRIPTION_PATH);
+  }
+
+  private readFile(sessionId: string, containerPath: string): string | null {
     try {
-      return fs.readFileSync(this.descriptionPath(sessionId), 'utf8');
+      return fs.readFileSync(this.hostPath(sessionId, containerPath), 'utf8');
     } catch {
       return null;
     }
@@ -276,6 +314,7 @@ export class DescriptionService {
       code,
       message: detail.message,
       description: null,
+      testInstructions: null,
       output: detail.output,
     };
   }

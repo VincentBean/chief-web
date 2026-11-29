@@ -120,6 +120,8 @@ export interface Settings {
   openrouterApiKey: { configured: boolean; last4: string | null };
   elevenlabsApiKey: { configured: boolean; last4: string | null };
   voice: VoiceSettings;
+  /** The Plane integration (Plane B1); its token is masked like the others. */
+  plane: PlaneSettings;
   /** Scribe's credits per minute, measured after a Scribe call (voice US-023); null before one. */
   voiceScribeCreditsPerMin: number | null;
   /** The account the operator made the default; null when the fallback applies. */
@@ -204,6 +206,7 @@ export interface SettingsUpdate {
   openrouterApiKey?: string | null;
   elevenlabsApiKey?: string | null;
   voice?: Partial<VoiceSettings>;
+  plane?: PlaneSettingsUpdate;
   /** An existing account id; `null` hands the choice to the fallback. */
   defaultClaudeAccountId?: string | null;
   /** An existing account id; `null` follows the default account. */
@@ -789,6 +792,13 @@ export interface Session {
    * nothing started it. Marking it ready starts it there and then.
    */
   scheduleMissed: boolean;
+  /**
+   * The session's headless planning draft, if it has one (headless planning
+   * A5): the list shows "N questions" while it waits on the operator.
+   */
+  planningDraft: { state: PlanningDraftState; openQuestions: number } | null;
+  /** The Plane story this session was picked up from; null for any other. */
+  plane: { ref: string; url: string | null } | null;
   queuedAt: string | null;
   /** 1-based place in the FIFO build queue (US-018); null when not waiting. */
   queuePosition: number | null;
@@ -1072,6 +1082,74 @@ export interface Planning {
   prd: PrdStatus;
   /** The standard questions from Settings, re-read on every request. */
   readonly questions: string[];
+  /** The headless planning draft (headless planning A4); `null` when none was asked for. */
+  readonly draft: PlanningDraft | null;
+}
+
+/** Mirrors the server's `PlanningDraftState`. */
+export type PlanningDraftState = 'queued' | 'drafting' | 'questions' | 'done' | 'failed' | 'interrupted' | 'held';
+
+/** One question the headless planner left open; mirrors the server's `PlanningQuestion`. */
+export interface PlanningQuestion {
+  id: string;
+  round: number;
+  position: number;
+  question: string;
+  context: string | null;
+  /** Two to four options, or none for a free-text question. */
+  options: string[];
+  /** One of `options` when there are any; free text otherwise. */
+  recommendation: string | null;
+  status: 'open' | 'answered' | 'dismissed';
+  answer: string | null;
+  askedAt: string;
+  answeredAt: string | null;
+}
+
+/** Mirrors the server's `PlanningDraftView`. */
+export interface PlanningDraft {
+  state: PlanningDraftState;
+  round: number;
+  lastError: string | null;
+  startedAt: string;
+  updatedAt: string;
+  /** Open questions, and the history of answered and dismissed ones. */
+  questions: PlanningQuestion[];
+  /** The PRD's `## TL;DR`: what will be built, in a few sentences; `null` without one. */
+  summary: string | null;
+}
+
+/** "Draft it for me": a headless Claude researches and writes the PRD, then lists what it could not decide. */
+export async function startPlanningDraft(id: string, context?: string): Promise<Planning> {
+  return api<Planning>(`/api/sessions/${encodeURIComponent(id)}/planning/draft`, {
+    method: 'POST',
+    body: JSON.stringify(context === undefined || context === '' ? {} : { context }),
+  });
+}
+
+/** Answers every open question of the round at once; the planner resumes on them. */
+export async function answerPlanningDraft(
+  id: string,
+  answers: { questionId: string; answer: string }[],
+  note?: string,
+): Promise<Planning> {
+  return api<Planning>(`/api/sessions/${encodeURIComponent(id)}/planning/answers`, {
+    method: 'POST',
+    body: JSON.stringify({ answers, ...(note === undefined || note === '' ? {} : { note }) }),
+  });
+}
+
+/** "Request changes" on the draft: free text the planner applies to the PRD. */
+export async function revisePlanningDraft(id: string, note: string): Promise<Planning> {
+  return api<Planning>(`/api/sessions/${encodeURIComponent(id)}/planning/revise`, {
+    method: 'POST',
+    body: JSON.stringify({ note }),
+  });
+}
+
+/** Runs a failed, interrupted or held draft again, carrying on where it stopped. */
+export async function retryPlanningDraft(id: string): Promise<Planning> {
+  return api<Planning>(`/api/sessions/${encodeURIComponent(id)}/planning/draft/retry`, { method: 'POST' });
 }
 
 export async function fetchSession(id: string, signal?: AbortSignal): Promise<Session> {
@@ -2330,6 +2408,128 @@ export interface SentryIssue {
   attempts: number;
   createdAt: string;
   updatedAt: string;
+}
+
+/** Mirrors the server's `PlaneSettings` (Plane B1). */
+export interface PlaneSettings {
+  token: { configured: boolean; last4: string | null };
+  baseUrl: string;
+  workspaceSlug: string | null;
+  projectId: string | null;
+  pickupStateId: string | null;
+  inProgressStateId: string | null;
+  reviewStateId: string | null;
+  repositoryId: string | null;
+  pollIntervalMinutes: number;
+  picksPerTick: number;
+  /** Whether stories are picked up at all; the moves and comments always run. */
+  enabled: boolean;
+}
+
+/** Every field optional; `null` clears a stored value, an omitted token is kept. */
+export interface PlaneSettingsUpdate {
+  token?: string | null;
+  baseUrl?: string | null;
+  workspaceSlug?: string | null;
+  projectId?: string | null;
+  pickupStateId?: string | null;
+  inProgressStateId?: string | null;
+  reviewStateId?: string | null;
+  repositoryId?: string | null;
+  pollIntervalMinutes?: number;
+  picksPerTick?: number;
+  enabled?: boolean;
+}
+
+/**
+ * What the settings form holds while it asks Plane for its dropdowns. Fields
+ * left out fall back to the saved ones; the saved token only ever goes to the
+ * saved base URL.
+ */
+export interface PlaneConnection {
+  token?: string;
+  baseUrl?: string;
+  workspaceSlug?: string;
+}
+
+export interface PlaneProject {
+  id: string;
+  name: string;
+  identifier: string;
+}
+
+export interface PlaneState {
+  id: string;
+  name: string;
+  /** `backlog`, `unstarted`, `started`, `completed` or `cancelled`. */
+  group: string;
+  color: string;
+}
+
+export async function fetchPlaneProjects(connection: PlaneConnection): Promise<PlaneProject[]> {
+  const answer = await api<{ projects: PlaneProject[] }>('/api/plane/projects', {
+    method: 'POST',
+    body: JSON.stringify(connection),
+  });
+  return answer.projects;
+}
+
+export async function fetchPlaneStates(connection: PlaneConnection, projectId: string): Promise<PlaneState[]> {
+  const answer = await api<{ states: PlaneState[] }>('/api/plane/states', {
+    method: 'POST',
+    body: JSON.stringify({ ...connection, projectId }),
+  });
+  return answer.states;
+}
+
+/** "Test connection": how many projects the token can see. */
+export async function testPlaneConnection(connection: PlaneConnection): Promise<{ ok: true; projects: number }> {
+  return api<{ ok: true; projects: number }>('/api/plane/test', { method: 'POST', body: JSON.stringify(connection) });
+}
+
+/** Mirrors the server's `PlaneIssueView`: one story chief-web picked up. */
+export interface PlaneIssue {
+  id: string;
+  workItemId: string;
+  projectId: string;
+  ref: string;
+  title: string;
+  url: string | null;
+  /** Null when the session was deleted, or never made (see `sessionName`). */
+  sessionId: string | null;
+  /** Set once a session was made; kept after it is deleted. */
+  sessionName: string | null;
+  pickedAt: string;
+  inProgressSynced: boolean;
+  reviewSynced: boolean;
+  /** The comment with the pull request and the test steps, posted after the move to review. */
+  reviewCommentPosted: boolean;
+  endedCommentPosted: boolean;
+  lastError: string | null;
+  attempts: number;
+  sessionStatus: SessionStatus | null;
+  prUrl: string | null;
+}
+
+export interface PlaneIssueList {
+  issues: PlaneIssue[];
+  /** Whether a token and workspace are saved; without them nothing is polled. */
+  configured: boolean;
+  generatedAt: string;
+}
+
+export async function fetchPlaneIssues(signal?: AbortSignal): Promise<PlaneIssueList> {
+  return api<PlaneIssueList>('/api/plane/issues', signal ? { signal } : {});
+}
+
+/** Forgets a story whose session is gone, so the next poll picks it up again. */
+export async function pickUpPlaneIssueAgain(id: string): Promise<void> {
+  await api<undefined>(`/api/plane/issues/${encodeURIComponent(id)}/pick-up-again`, { method: 'POST' });
+}
+
+/** Gives a story's session creation its attempts back and polls now. */
+export async function retryPlaneIssue(id: string): Promise<void> {
+  await api<undefined>(`/api/plane/issues/${encodeURIComponent(id)}/retry`, { method: 'POST' });
 }
 
 /** Mirrors the server's `SentryIssueList`. */

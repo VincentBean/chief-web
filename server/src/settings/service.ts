@@ -657,6 +657,23 @@ export function getPlanningModel(db: Database): AgentModel | null {
   return readModel(db, 'planning_model');
 }
 
+/** Bounds and default for how many headless planning drafts run at once. */
+export const MIN_PLANNING_CONCURRENT_DRAFTS = 1;
+export const MAX_PLANNING_CONCURRENT_DRAFTS = 10;
+export const DEFAULT_PLANNING_CONCURRENT_DRAFTS = 2;
+
+/**
+ * How many headless planning drafts may run at the same time (headless
+ * planning A2). Each one is a `claude -p` in its own container, so the cap is
+ * what keeps a Plane backlog from becoming a fleet. Clamped, like the Sentry
+ * pass's cap, so a hand-edited `0` cannot wedge the queue.
+ */
+export function getPlanningMaxConcurrentDrafts(db: Database): number {
+  const stored = getSettingNumber(db, 'planning_max_concurrent_drafts', 0);
+  if (stored <= 0) return DEFAULT_PLANNING_CONCURRENT_DRAFTS;
+  return Math.min(MAX_PLANNING_CONCURRENT_DRAFTS, Math.max(MIN_PLANNING_CONCURRENT_DRAFTS, stored));
+}
+
 /** As above, for the headless `claude -p` of each build iteration. */
 export function getBuildModel(db: Database): AgentModel | null {
   return readModel(db, 'build_model');

@@ -35,6 +35,7 @@ import { useToast } from '../toast.tsx';
 import { Badge, Notice, PageHeader, Panel, Skeleton } from '../ui.tsx';
 import { AgentTokenPanel } from './AgentToken.tsx';
 import { ClaudeAccountsPanel } from './ClaudeAccounts.tsx';
+import { fromPlaneForm, type PlaneForm, PlanePanel, toPlaneForm } from './PlaneSettings.tsx';
 import { playPcm16 } from '../voice/pcm.ts';
 import { recordWav } from '../voice/wav.ts';
 
@@ -73,7 +74,7 @@ const toQuestions = (text: string): string[] =>
  */
 export function Settings() {
   const toast = useToast();
-  const { claude } = useAppData();
+  const { claude, repositories } = useAppData();
   const [settings, setSettings] = useState<SettingsData | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [token, setToken] = useState('');
@@ -109,11 +110,13 @@ export function Settings() {
   const [sentryPlans, setSentryPlans] = useState('2');
   const [sentryBaseUrl, setSentryBaseUrl] = useState('');
   const [voiceForm, setVoiceForm] = useState<VoiceForm | null>(null);
+  const [planeForm, setPlaneForm] = useState<PlaneForm | null>(null);
+  const [planeToken, setPlaneToken] = useState('');
   const [openrouterKey, setOpenrouterKey] = useState('');
   const [elevenlabsKey, setElevenlabsKey] = useState('');
   /** OpenRouter's verdict on each model name, shown under its field. */
   const [slugProblems, setSlugProblems] = useState<Partial<Record<keyof OpenRouterSlugs, string>>>({});
-  const [busy, setBusy] = useState<'save' | 'validate' | 'remove' | 'remove-sentry' | 'remove-voice-key' | null>(null);
+  const [busy, setBusy] = useState<'save' | 'validate' | 'remove' | 'remove-sentry' | 'remove-voice-key' | 'remove-plane' | null>(null);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -156,6 +159,7 @@ export function Settings() {
     setSentryPlans(String(loaded.sentryPlansPerTick));
     setSentryBaseUrl(loaded.sentryBaseUrl);
     setVoiceForm(toVoiceForm(loaded.voice));
+    setPlaneForm(toPlaneForm(loaded.plane));
   }
 
   // An action resolving to `null` has already said what went wrong on the page itself.
@@ -249,6 +253,14 @@ export function Settings() {
     if (openrouterKey.trim() !== '') update.openrouterApiKey = openrouterKey.trim();
     if (elevenlabsKey.trim() !== '') update.elevenlabsApiKey = elevenlabsKey.trim();
     if (voice !== null) update.voice = voice.voice;
+    if (planeForm !== null) {
+      const plane = fromPlaneForm(planeForm);
+      if ('error' in plane) {
+        toast.error(plane.error);
+        return;
+      }
+      update.plane = planeToken.trim() === '' ? plane.plane : { ...plane.plane, token: planeToken.trim() };
+    }
     setAdvisorError(null);
     setQuestionsError(null);
     run('save', async () => {
@@ -291,6 +303,7 @@ export function Settings() {
       applyLoaded(saved);
       setToken('');
       setSentryToken('');
+      setPlaneToken('');
       setOpenrouterKey('');
       setElevenlabsKey('');
       return 'Settings saved.';
@@ -310,6 +323,14 @@ export function Settings() {
       applyLoaded(await saveSettings({ githubToken: null }));
       setToken('');
       return 'GitHub token removed.';
+    });
+  };
+
+  const onRemovePlaneToken = (): void => {
+    run('remove-plane', async () => {
+      applyLoaded(await saveSettings({ plane: { token: null } }));
+      setPlaneToken('');
+      return 'Plane token removed.';
     });
   };
 
@@ -383,7 +404,9 @@ export function Settings() {
     sentryBaseUrl !== settings.sentryBaseUrl ||
     openrouterKey.trim() !== '' ||
     elevenlabsKey.trim() !== '' ||
-    JSON.stringify(voiceForm) !== JSON.stringify(toVoiceForm(settings.voice));
+    JSON.stringify(voiceForm) !== JSON.stringify(toVoiceForm(settings.voice)) ||
+    planeToken.trim() !== '' ||
+    JSON.stringify(planeForm) !== JSON.stringify(toPlaneForm(settings.plane));
   return (
     <div className="page page--narrow">
       <PageHeader title="Settings" subtitle="Applies to every repository and session. Changes take effect at the next iteration; nothing running is interrupted." />
@@ -697,6 +720,20 @@ export function Settings() {
             <p className="field__hint">The Claude account issue plans and fix sessions run on. A fix session keeps the account it was created with; Default follows the default account.</p>
           </div>
         </Panel>
+
+        {planeForm !== null && (
+          <PlanePanel
+            settings={settings.plane}
+            form={planeForm}
+            setForm={(change) => setPlaneForm((current) => (current === null ? current : change(current)))}
+            token={planeToken}
+            setToken={setPlaneToken}
+            repositories={repositories ?? []}
+            busy={busy !== null}
+            removing={busy === 'remove-plane'}
+            onRemoveToken={onRemovePlaneToken}
+          />
+        )}
 
         <VoicePanel
           settings={settings}

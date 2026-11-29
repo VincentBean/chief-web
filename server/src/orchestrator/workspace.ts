@@ -106,7 +106,7 @@ export function writeSessionFile(
   config: Pick<Config, 'workspacesDir'>,
   sessionId: string,
   relativePath: string,
-  content: string,
+  content: string | Buffer,
 ): string {
   const segments = relativePath.split('/').filter((segment) => segment !== '');
   const file = path.join(sessionRepoDir(config, sessionId), ...segments);

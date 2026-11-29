@@ -25,10 +25,14 @@ export const CLAUDE_NOT_AUTHENTICATED_MESSAGE =
  * on a probe container (`ClaudeService.signedInRecently`); only without one are
  * the accounts probed.
  *
+ * A probe that could not run (a timeout while the Docker daemon stalls, say)
+ * proves nothing about the credentials, so for such an account the last answer
+ * the CLI gave stands, within `CLAUDE_LAST_ANSWER_TRUST_MS`. Only "signed out"
+ * from the CLI itself, or no answer at all, blocks the launch.
+ *
  * The status is **409**, never 401: the frontend reads 401 as an expired
  * session cookie and redirects to the login page, which would hide the real
- * reason. A probe that could not run counts as signed out — chief-web fails
- * closed, and reports why.
+ * reason. Without a usable answer chief-web fails closed, and reports why.
  */
 export function requireClaudeAuth(claude: ClaudeService): RequestHandler {
   return (_req, res, next) => {
@@ -40,6 +44,17 @@ export function requireClaudeAuth(claude: ClaudeService): RequestHandler {
       .statuses()
       .then((accounts) => {
         if (accounts.some((account) => account.authenticated)) {
+          next();
+          return;
+        }
+        // A probe that could not run is not a "signed out". When the CLI's
+        // last answer for that account was "signed in", that answer stands.
+        const vouched = accounts.filter((account) => account.error !== null && claude.lastAnswerSignedIn(account.id));
+        if (vouched.length > 0) {
+          logger.warn('the Claude status check could not run; using the last answer the CLI gave', {
+            accounts: vouched.map((account) => account.id),
+            error: probeErrors(vouched),
+          });
           next();
           return;
         }

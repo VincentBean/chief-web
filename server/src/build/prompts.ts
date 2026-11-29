@@ -134,6 +134,7 @@ export function agentCommand(
   advisor?: string | null,
   effort?: string | null,
   mcpConfigFile?: string | null,
+  resumeId?: string | null,
 ): string[] {
   // `stream-json` is what makes the live log possible: the default text format
   // prints nothing until the agent exits, which for one iteration is up to an
@@ -155,6 +156,9 @@ export function agentCommand(
     ...(advisor == null || advisor === '' ? [] : ['--advisor', advisor]),
     ...(effort == null || effort === '' ? [] : ['--effort', effort]),
     ...(mcpConfigFile == null || mcpConfigFile === '' ? [] : ['--mcp-config', mcpConfigFile]),
+    // A headless planning draft's later rounds carry on its conversation
+    // (headless planning A2); nothing else resumes, and omits the flag.
+    ...(resumeId == null || resumeId === '' ? [] : ['--resume', resumeId]),
     '--dangerously-skip-permissions',
     '--output-format',
     'stream-json',

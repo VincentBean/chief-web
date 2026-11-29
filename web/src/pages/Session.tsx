@@ -3,6 +3,7 @@ import { type FormEvent, lazy, Suspense, useEffect, useRef, useState } from 'rea
 import { AccountPicker } from '../AccountPicker.tsx';
 import {
   answerDecision,
+  answerPlanningDraft,
   ApiError,
   backToPlanning,
   type Build,
@@ -17,6 +18,7 @@ import {
   isDeliveryStage,
   fetchBuild,
   fetchPlanning,
+  fetchPrd,
   fetchSession,
   fetchSettings,
   leaveQueue,
@@ -24,13 +26,18 @@ import {
   MAX_PARALLEL_STORIES,
   MIN_PARALLEL_STORIES,
   type Planning,
+  type PlanningDraft,
+  type PlanningQuestion,
   recurringTaskPath,
   type PrdParseError,
   type PrdStatus,
   retryDelivery,
+  retryPlanningDraft,
   retrySession,
   retrySessionSetup,
+  revisePlanningDraft,
   type Session as SessionData,
+  type SessionPrd,
   setSessionClaudeAccount,
   setSessionCodeReview,
   setSessionEffort,
@@ -39,6 +46,7 @@ import {
   setSessionSchedule,
   startBuild,
   startPlanning,
+  startPlanningDraft,
   stopBuild,
   stopPlanning,
   type Story,
@@ -53,7 +61,7 @@ import { Link, navigate, sessionIdFromPath, useLocation } from '../router.tsx';
 import { countdown, fromLocalParts, localTime, normaliseTime, startsIn, toLocalInputParts } from '../schedule.ts';
 import type { PaneStatus, TerminalPaneHandle } from '../TerminalPane.tsx';
 import { useToast } from '../toast.tsx';
-import { Badge, Facts, FeedbackBadge, Notice, PageHeader, Panel, Progress, SESSION_TONE, SideColumn, Skeleton, STORY_TONE, StatusBadge, type Tone } from '../ui.tsx';
+import { Badge, Facts, FeedbackBadge, Notice, PageHeader, Panel, PlaneBadge, Progress, SESSION_TONE, SideColumn, Skeleton, STORY_TONE, StatusBadge, type Tone } from '../ui.tsx';
 import { useCall } from '../voice/CallProvider.tsx';
 import { DeletionWarning } from './Sessions.tsx';
 
@@ -68,6 +76,7 @@ const TerminalPane = lazy(() =>
 
 type Busy =
   | 'start'
+  | 'draft'
   | 'stop'
   | 'ready'
   | 'planning'
@@ -202,6 +211,30 @@ export function Session() {
       return next.mode === 'edit'
         ? `Planning resumed with chief’s edit prompt for ${next.prd.path}.`
         : `Planning started. Claude will write ${next.prd.path}.`;
+    });
+
+  const onDraft = (context: string): void =>
+    run('draft', async () => {
+      setPlanning(await startPlanningDraft(id, context));
+      return 'Drafting started. Claude researches the code and writes the PRD; its open questions appear here.';
+    });
+
+  const onAnswerDraft = (answers: { questionId: string; answer: string }[], note: string): void =>
+    run('draft', async () => {
+      setPlanning(await answerPlanningDraft(id, answers, note));
+      return 'Answers sent. Claude is updating the PRD.';
+    });
+
+  const onReviseDraft = (note: string): void =>
+    run('draft', async () => {
+      setPlanning(await revisePlanningDraft(id, note));
+      return 'Changes sent. Claude is updating the PRD.';
+    });
+
+  const onRetryDraft = (): void =>
+    run('draft', async () => {
+      setPlanning(await retryPlanningDraft(id));
+      return 'Drafting again, from where it stopped.';
     });
 
   const onStopPlanning = (): void =>
@@ -459,6 +492,7 @@ export function Session() {
           <>
             {session.name} <StatusBadge session={session} />
             <FeedbackBadge session={session} />
+            <PlaneBadge session={session} />
             {build.queued && <Badge tone="wait">queued #{build.queuePosition ?? 1}</Badge>}
           </>
         }
@@ -528,7 +562,20 @@ export function Session() {
       <div className="grid grid--main-aside">
         <div className="stack">
           {session.feedback !== null && <FeedbackPanel feedback={session.feedback} />}
-          {status === 'pending' && (
+          {status === 'pending' && planning.draft !== null && (
+            <PlanningDraftPanel
+              sessionId={session.id}
+              draft={planning.draft}
+              planning={planning}
+              busy={busy}
+              onAnswer={onAnswerDraft}
+              onRevise={onReviseDraft}
+              onRetry={onRetryDraft}
+              onContinueInTerminal={() => onStartPlanning('')}
+            />
+          )}
+          {/* With a draft, the terminal only appears once the operator carries the draft on in it. */}
+          {status === 'pending' && (planning.draft === null || planning.terminalId !== null) && (
             <PlanningPanel
               sessionId={session.id}
               planning={planning}
@@ -536,6 +583,7 @@ export function Session() {
               busy={busy}
               onStart={onStartPlanning}
               onStop={onStopPlanning}
+              onDraft={planning.draft === null ? onDraft : null}
             />
           )}
           {readyErrors !== null && readyErrors.length > 0 && <PrdErrors errors={readyErrors} title="Mark ready was refused" />}
@@ -871,6 +919,7 @@ function PlanningPanel({
   busy,
   onStart,
   onStop,
+  onDraft,
 }: {
   readonly sessionId: string;
   readonly planning: Planning;
@@ -878,6 +927,8 @@ function PlanningPanel({
   readonly busy: Busy;
   readonly onStart: (context: string) => void;
   readonly onStop: () => void;
+  /** "Draft it for me"; `null` once the session has a draft, which has its own panel. */
+  readonly onDraft: ((context: string) => void) | null;
 }) {
   const [context, setContext] = useState('');
   /** Kept apart from `planning.terminalId` so the pane survives an exit. */
@@ -892,6 +943,9 @@ function PlanningPanel({
   }, [planning.terminalId, planning.running, closed]);
 
   const resume = planning.nextMode === 'edit' || planning.terminalId !== null;
+  // A headless draft writes a new PRD from what it is told, so it is offered
+  // only before anything has been planned.
+  const canDraft = onDraft !== null && attached === null && planning.terminalId === null && planning.nextMode === 'create';
 
   const toast = useToast();
   const pane = useRef<TerminalPaneHandle>(null);
@@ -917,10 +971,22 @@ function PlanningPanel({
       }
       actions={
         <>
+          {canDraft && (
+            <button
+              type="button"
+              className="button button--primary"
+              onClick={() => onDraft(context.trim())}
+              disabled={busy !== null || !cloned || context.trim() === ''}
+              title={context.trim() === '' ? 'Say what to build first' : undefined}
+            >
+              <Icon name="zap" />
+              {busy === 'draft' ? 'Starting…' : 'Draft it for me'}
+            </button>
+          )}
           {!planning.running && (
             <button
               type="button"
-              className={attached === null ? 'button button--primary' : 'button'}
+              className={attached === null && !canDraft ? 'button button--primary' : 'button'}
               onClick={() => onStart(context.trim())}
               disabled={busy !== null || !cloned}
             >
@@ -960,7 +1026,9 @@ function PlanningPanel({
             placeholder="A login screen with email and password, rate limited…"
           />
           <p className="field__hint">
-            Optional. Passed to Claude as the starting context; it interviews you before writing the PRD either way.
+            {canDraft
+              ? 'Draft it for me: Claude reads the code, writes the whole PRD on its own and comes back with only the questions it could not settle, as cards on this page. Start planning instead opens a terminal where it interviews you first.'
+              : 'Optional. Passed to Claude as the starting context; it interviews you before writing the PRD either way.'}
           </p>
         </div>
       )}
@@ -1012,6 +1080,438 @@ function PlanningPanel({
         </p>
       )}
     </Panel>
+  );
+}
+
+/* ------------------------------------------------------------ planning draft */
+
+const DRAFT_BADGE: Record<PlanningDraft['state'], { tone: Tone; label: string }> = {
+  queued: { tone: 'wait', label: 'queued' },
+  drafting: { tone: 'active', label: 'drafting' },
+  questions: { tone: 'wait', label: 'needs answers' },
+  done: { tone: 'ready', label: 'draft complete' },
+  failed: { tone: 'danger', label: 'failed' },
+  interrupted: { tone: 'danger', label: 'interrupted' },
+  held: { tone: 'wait', label: 'usage limit' },
+};
+
+/** "3 min" since a moment, for the drafting line; the page's poll keeps it moving. */
+function since(iso: string): string {
+  const minutes = Math.floor((Date.now() - new Date(iso).getTime()) / 60000);
+  return minutes < 1 ? 'under a minute' : `${String(minutes)} min`;
+}
+
+/**
+ * The headless planner's draft (headless planning A5): what it is doing, the
+ * questions it could not settle as cards, and the PRD once nothing is open.
+ * The terminal is not part of it; "Continue in terminal" opens one on the
+ * same conversation for an operator who would rather type.
+ */
+function PlanningDraftPanel({
+  sessionId,
+  draft,
+  planning,
+  busy,
+  onAnswer,
+  onRevise,
+  onRetry,
+  onContinueInTerminal,
+}: {
+  readonly sessionId: string;
+  readonly draft: PlanningDraft;
+  readonly planning: Planning;
+  readonly busy: Busy;
+  readonly onAnswer: (answers: { questionId: string; answer: string }[], note: string) => void;
+  readonly onRevise: (note: string) => void;
+  readonly onRetry: () => void;
+  readonly onContinueInTerminal: () => void;
+}) {
+  const open = draft.questions.filter((question) => question.status === 'open');
+  const decided = draft.questions.filter((question) => question.status === 'answered');
+  const running = draft.state === 'queued' || draft.state === 'drafting';
+  // Only a live terminal holds the conversation; an exited one leaves the cards free.
+  const inTerminal = planning.running;
+  const retryable = draft.state === 'failed' || draft.state === 'interrupted' || draft.state === 'held';
+  const badge = DRAFT_BADGE[draft.state];
+
+  return (
+    <Panel
+      title="Planning draft"
+      icon="zap"
+      meta={
+        <Badge tone={badge.tone} pulse={draft.state === 'drafting'}>
+          {draft.state === 'questions' ? `${String(open.length)} ${open.length === 1 ? 'question' : 'questions'}` : badge.label}
+        </Badge>
+      }
+      actions={
+        <>
+          {retryable && (
+            <button type="button" className="button button--primary" onClick={onRetry} disabled={busy !== null || inTerminal}>
+              <Icon name="sync" />
+              {busy === 'draft' ? 'Retrying…' : 'Retry'}
+            </button>
+          )}
+          {/* Once a terminal exists its own panel resumes it. */}
+          {!running && planning.terminalId === null && planning.canStart === 'plan' && (
+            <button type="button" className="button button--quiet" onClick={onContinueInTerminal} disabled={busy !== null}>
+              <Icon name="terminal" />
+              {busy === 'start' ? 'Opening…' : 'Continue in terminal'}
+            </button>
+          )}
+        </>
+      }
+    >
+      {draft.summary !== null && (
+        <section className="draft-summary" aria-label="What will get built">
+          <h3 className="draft-summary__title">What will get built</h3>
+          <p className="draft-summary__text">{draft.summary}</p>
+        </section>
+      )}
+      {draft.state === 'queued' && (
+        <p className="muted">Every planning slot is taken, so this draft waits for one. It starts on its own.</p>
+      )}
+      {draft.state === 'drafting' && (
+        <Notice kind="info">
+          <strong>{draft.round === 0 ? 'Claude is reading the code and writing the PRD.' : 'Claude is updating the PRD.'}</strong>{' '}
+          Running for {since(draft.updatedAt)}. Its open questions appear here when it is done; you can leave this page.
+        </Notice>
+      )}
+      {draft.state === 'failed' && (
+        <Notice kind="error">
+          <strong>The draft did not finish.</strong> {draft.lastError ?? 'Claude stopped without saying why.'} Retry carries
+          on with the same conversation.
+        </Notice>
+      )}
+      {draft.state === 'interrupted' && (
+        <Notice kind="warn">
+          <strong>chief-web restarted while Claude was drafting.</strong> Retry carries on with the same conversation, so
+          the work it had done is kept.
+        </Notice>
+      )}
+      {draft.state === 'held' && (
+        <Notice kind="warn">
+          <strong>The Claude account hit its usage limit.</strong> The draft runs again on its own once the limit lifts, or
+          retry now on another account.
+        </Notice>
+      )}
+      {draft.state !== 'failed' && draft.lastError !== null && <Notice kind="warn">{draft.lastError}</Notice>}
+
+      {inTerminal && (
+        <Notice kind="info">
+          This draft is carried on in the terminal below. Answer there, or close the terminal to answer the cards here.
+        </Notice>
+      )}
+
+      {draft.state === 'questions' && open.length > 0 && (
+        <DraftQuestions
+          // A new round is a new set of cards, with fresh choices.
+          key={open.map((question) => question.id).join(',')}
+          questions={open}
+          disabled={busy !== null || inTerminal}
+          sending={busy === 'draft'}
+          onSend={onAnswer}
+        />
+      )}
+
+      {draft.state === 'done' && (
+        <>
+          <p className="muted">
+            Nothing is left open. Read the draft below, then mark the session ready, or ask for changes first.
+          </p>
+          <DraftPrdPreview sessionId={sessionId} version={`${draft.updatedAt}|${planning.prd.updatedAt ?? ''}`} />
+          <ReviseForm disabled={busy !== null || inTerminal} sending={busy === 'draft'} onSend={onRevise} />
+        </>
+      )}
+
+      {decided.length > 0 && (
+        <details className="disclosure">
+          <summary className="disclosure__summary">
+            <Icon name="chevron-right" />
+            Decided ({decided.length})
+          </summary>
+          <div className="disclosure__body">
+            <ul className="draft-decided">
+              {decided.map((question) => (
+                <li key={question.id}>
+                  <strong>{question.question}</strong>
+                  <div className="draft-decided__answer">{question.answer}</div>
+                </li>
+              ))}
+            </ul>
+          </div>
+        </details>
+      )}
+    </Panel>
+  );
+}
+
+/** What the operator picked for one card: an option, or their own words. */
+interface CardChoice {
+  readonly option: number | 'other';
+  readonly other: string;
+}
+
+function initialChoice(question: PlanningQuestion): CardChoice {
+  const recommended = question.recommendation === null ? -1 : question.options.indexOf(question.recommendation);
+  return recommended >= 0 ? { option: recommended, other: '' } : { option: 'other', other: '' };
+}
+
+function recommendedChoice(question: PlanningQuestion, current: CardChoice): CardChoice {
+  if (question.recommendation === null) return current;
+  const index = question.options.indexOf(question.recommendation);
+  return index >= 0 ? { option: index, other: current.other } : { option: 'other', other: question.recommendation };
+}
+
+function choiceAnswer(question: PlanningQuestion, choice: CardChoice): string {
+  return choice.option === 'other' ? choice.other.trim() : (question.options[choice.option] ?? '');
+}
+
+/** One round of open questions, sent together: the planner resumes once, on all of them. */
+function DraftQuestions({
+  questions,
+  disabled,
+  sending,
+  onSend,
+}: {
+  readonly questions: readonly PlanningQuestion[];
+  readonly disabled: boolean;
+  readonly sending: boolean;
+  readonly onSend: (answers: { questionId: string; answer: string }[], note: string) => void;
+}) {
+  const [choices, setChoices] = useState<Record<string, CardChoice>>(() =>
+    Object.fromEntries(questions.map((question) => [question.id, initialChoice(question)])),
+  );
+  const [note, setNote] = useState('');
+
+  const choiceFor = (question: PlanningQuestion): CardChoice => choices[question.id] ?? initialChoice(question);
+  const answers = questions.map((question) => ({ questionId: question.id, answer: choiceAnswer(question, choiceFor(question)) }));
+  const missing = answers.filter((entry) => entry.answer === '').length;
+  const anyRecommendation = questions.some((question) => question.recommendation !== null);
+
+  const choose = (question: PlanningQuestion, choice: CardChoice): void =>
+    setChoices((current) => ({ ...current, [question.id]: choice }));
+
+  const useRecommendations = (): void =>
+    setChoices((current) =>
+      Object.fromEntries(questions.map((question) => [question.id, recommendedChoice(question, current[question.id] ?? initialChoice(question))])),
+    );
+
+  const send = (event: FormEvent): void => {
+    event.preventDefault();
+    if (!disabled && missing === 0) onSend(answers, note.trim());
+  };
+
+  return (
+    <form className="draft-questions" onSubmit={send}>
+      <p className="muted">
+        Claude wrote the whole PRD and went with its recommendation wherever it was unsure; each card below is one of
+        those assumptions. Change what you disagree with and send them together.
+      </p>
+      {questions.map((question, index) => (
+        <QuestionCard
+          key={question.id}
+          number={index + 1}
+          question={question}
+          choice={choiceFor(question)}
+          disabled={disabled}
+          onChoose={(choice) => choose(question, choice)}
+        />
+      ))}
+      <div className="field">
+        <label className="field__label" htmlFor="draft-note">
+          Anything else?
+        </label>
+        <textarea
+          id="draft-note"
+          className="field__input"
+          rows={2}
+          value={note}
+          onChange={(event) => setNote(event.target.value)}
+          placeholder="Optional. Goes to Claude with the answers: “Keep the first version small”, “US-003 is out of scope”…"
+          disabled={disabled}
+        />
+      </div>
+      <div className="field__actions">
+        <button type="submit" className="button button--primary" disabled={disabled || missing > 0}>
+          <Icon name="check" />
+          {sending ? 'Sending…' : 'Send answers'}
+        </button>
+        {anyRecommendation && (
+          <button type="button" className="button" onClick={useRecommendations} disabled={disabled}>
+            Use all recommendations
+          </button>
+        )}
+        {missing > 0 && (
+          <span className="field__hint">
+            {missing} {missing === 1 ? 'question still needs' : 'questions still need'} an answer.
+          </span>
+        )}
+      </div>
+    </form>
+  );
+}
+
+function QuestionCard({
+  number,
+  question,
+  choice,
+  disabled,
+  onChoose,
+}: {
+  readonly number: number;
+  readonly question: PlanningQuestion;
+  readonly choice: CardChoice;
+  readonly disabled: boolean;
+  readonly onChoose: (choice: CardChoice) => void;
+}) {
+  const name = `draft-question-${question.id}`;
+  const freeText = question.options.length === 0;
+  return (
+    <fieldset className="draft-question" disabled={disabled}>
+      <legend className="draft-question__title">
+        {number}. {question.question}
+      </legend>
+      {question.context !== null && <p className="muted">{question.context}</p>}
+      {!freeText && (
+        <div className="draft-question__options" role="radiogroup">
+          {question.options.map((option, index) => (
+            <label className="radio" key={`${String(index)}:${option}`}>
+              <input
+                type="radio"
+                name={name}
+                checked={choice.option === index}
+                onChange={() => onChoose({ option: index, other: choice.other })}
+              />
+              <span>
+                {option} {option === question.recommendation && <Badge tone="ready">recommended</Badge>}
+              </span>
+            </label>
+          ))}
+          <label className="radio">
+            <input type="radio" name={name} checked={choice.option === 'other'} onChange={() => onChoose({ option: 'other', other: choice.other })} />
+            <span>Something else</span>
+          </label>
+        </div>
+      )}
+      {(freeText || choice.option === 'other') && (
+        <textarea
+          className="field__input"
+          rows={2}
+          aria-label={`Your answer to question ${String(number)}`}
+          value={choice.other}
+          onChange={(event) => onChoose({ option: 'other', other: event.target.value })}
+          placeholder={freeText && question.recommendation !== null ? question.recommendation : 'Your answer, in your own words.'}
+        />
+      )}
+      {freeText && question.recommendation !== null && (
+        <p className="field__hint">
+          <strong>It would go with:</strong> {question.recommendation}{' '}
+          {choice.other.trim() === '' && (
+            <button type="button" className="link link--button" onClick={() => onChoose({ option: 'other', other: question.recommendation ?? '' })}>
+              Use this
+            </button>
+          )}
+        </p>
+      )}
+    </fieldset>
+  );
+}
+
+function ReviseForm({
+  disabled,
+  sending,
+  onSend,
+}: {
+  readonly disabled: boolean;
+  readonly sending: boolean;
+  readonly onSend: (note: string) => void;
+}) {
+  const [note, setNote] = useState('');
+  const send = (event: FormEvent): void => {
+    event.preventDefault();
+    if (!disabled && note.trim() !== '') onSend(note.trim());
+  };
+  return (
+    <form className="field" onSubmit={send}>
+      <label className="field__label" htmlFor="draft-revise">
+        Request changes
+      </label>
+      <textarea
+        id="draft-revise"
+        className="field__input"
+        rows={3}
+        value={note}
+        onChange={(event) => setNote(event.target.value)}
+        placeholder="Split US-002 in two, and leave the admin screen for a later session."
+        disabled={disabled}
+      />
+      <div className="field__actions">
+        <button type="submit" className="button" disabled={disabled || note.trim() === ''}>
+          <Icon name="pencil" />
+          {sending ? 'Sending…' : 'Send changes'}
+        </button>
+      </div>
+    </form>
+  );
+}
+
+/** The drafted PRD as stories, re-read whenever the draft or the file changes. */
+function DraftPrdPreview({ sessionId, version }: { readonly sessionId: string; readonly version: string }) {
+  const [prd, setPrd] = useState<SessionPrd | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    fetchPrd(sessionId, controller.signal)
+      .then((loaded) => {
+        setPrd(loaded);
+        setError(null);
+      })
+      .catch((cause: unknown) => {
+        if (controller.signal.aborted) return;
+        if (redirectIfUnauthorised(cause)) return;
+        setError(describeError(cause));
+      });
+    return () => controller.abort();
+  }, [sessionId, version]);
+
+  if (error !== null) return <Notice kind="error">Could not load the PRD: {error}</Notice>;
+  if (prd === null) return <Skeleton lines={4} />;
+  if (!prd.status.exists) return <Notice kind="warn">The planner finished, but no PRD was written.</Notice>;
+
+  return (
+    <div className="stack">
+      {prd.project !== null && <strong>{prd.project}</strong>}
+      {prd.description !== null && <p className="muted">{prd.description}</p>}
+      {!prd.status.parses && <PrdErrors errors={prd.status.errors} />}
+      {prd.stories.map((story) => (
+        <div className="draft-prd__story" key={story.id}>
+          <span>
+            <span className="mono muted">{story.id}</span> <strong>{story.title}</strong>
+          </span>
+          {story.description !== '' && <span className="muted">{story.description}</span>}
+          {story.acceptanceCriteria.length > 0 && (
+            <details className="disclosure">
+              <summary className="disclosure__summary">
+                <Icon name="chevron-right" />
+                {story.acceptanceCriteria.length} acceptance {story.acceptanceCriteria.length === 1 ? 'criterion' : 'criteria'}
+              </summary>
+              <ul className="disclosure__body">
+                {story.acceptanceCriteria.map((criterion, index) => (
+                  <li key={`${String(index)}:${criterion.text}`}>{criterion.text}</li>
+                ))}
+              </ul>
+            </details>
+          )}
+        </div>
+      ))}
+      {prd.openQuestions.length > 0 && (
+        <Notice kind="warn">
+          The PRD still lists {prd.openQuestions.length} open {prd.openQuestions.length === 1 ? 'question' : 'questions'} under{' '}
+          <code className="mono">## Open Questions</code>.
+        </Notice>
+      )}
+    </div>
   );
 }
 

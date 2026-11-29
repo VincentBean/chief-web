@@ -243,6 +243,8 @@ function view(session: Session): SessionView {
   return {
     ...session,
     queuedAt: null,
+    planningDraft: null,
+    plane: null,
     repositoryName: 'demo',
     recurringTaskName: null,
     scheduleMissed: false,

@@ -113,6 +113,50 @@ export function FeedbackBadge({ session }: { readonly session: Pick<Session, 'fe
   );
 }
 
+/** The Plane story a session was picked up from (Plane B5), linking to it when Plane gave a URL. */
+export function PlaneBadge({ session }: { readonly session: Pick<Session, 'plane'> }) {
+  const plane = session.plane;
+  if (plane === null) return null;
+  if (plane.url === null) return <Badge title="Picked up from Plane">{plane.ref}</Badge>;
+  return (
+    <a className="badge badge--neutral badge--link mono" href={plane.url} target="_blank" rel="noreferrer" title="Open the story in Plane">
+      {plane.ref}
+    </a>
+  );
+}
+
+/**
+ * A pending session's planning draft, when it is the thing to look at: "3
+ * questions" while it waits on answers, "drafting" while Claude writes it
+ * (headless planning A5). Nothing once the session has left planning.
+ */
+export function DraftBadge({ session }: { readonly session: Pick<Session, 'status' | 'planningDraft'> }) {
+  const draft = session.planningDraft;
+  if (session.status !== 'pending' || draft === null) return null;
+  if (draft.state === 'questions' && draft.openQuestions > 0) {
+    return (
+      <Badge tone="wait" title="The planning draft waits on your answers">
+        {draft.openQuestions} {draft.openQuestions === 1 ? 'question' : 'questions'}
+      </Badge>
+    );
+  }
+  if (draft.state === 'queued' || draft.state === 'drafting') {
+    return (
+      <Badge tone="active" pulse={draft.state === 'drafting'} title="Claude is drafting the PRD">
+        drafting
+      </Badge>
+    );
+  }
+  if (draft.state === 'failed' || draft.state === 'interrupted') {
+    return (
+      <Badge tone="danger" title="The planning draft stopped; retry it on the session page">
+        draft {draft.state}
+      </Badge>
+    );
+  }
+  return null;
+}
+
 export function StatusBadge({ session }: { readonly session: Pick<Session, 'status' | 'prUrl'> }) {
   // Once a session is about its pull request, the badge is also the way to it:
   // the state and the thing in that state are the same click.

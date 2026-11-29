@@ -305,6 +305,46 @@ data volume (a `stat` plus a parse of a small markdown file), never through
 Docker. The parser lives in `server/src/prd/` and follows chief's
 `internal/prd/markdown.go`.
 
+### Headless drafts
+
+**Draft it for me** is the other way to plan, without a terminal. Claude runs
+headless (`claude -p`) in the session's container. It reads the code and writes
+the whole PRD on its own, taking its recommendation wherever something is open
+and marking each such assumption in the PRD. Then it comes back with only the
+questions it could not settle, at most six, each with two to four options.
+An optional description fills the same slot as **Start planning**'s.
+
+The PRD opens with a `## TL;DR`: two to four plain sentences on what will be
+built. The draft panel shows it at the top, under **What will get built**, so
+you know what the questions are about before you answer them. Claude keeps it
+up to date every round, and the panel reads it from the PRD each time, so an
+edit made in the planning terminal shows too.
+
+The questions appear as cards on the session page, with the recommendation
+preselected. Pick another option or write your own answer, add an optional
+note, and press **Send answers**; **Use all recommendations** accepts them all.
+Claude resumes the same conversation, updates the PRD and either asks again or
+says it is done. Answered questions collect under **Decided**. When the draft is
+done, **Request changes** sends free-text changes the same way, and **Mark
+ready** works as usual.
+
+- The draft runs on a Claude account like a build does, so the automatic choice
+  and [failover](claude-auth.md#failover) apply. When the account hits its usage
+  limit, the draft waits and runs again on its own once the limit lifts.
+- A draft that runs past 20 minutes is stopped and marked failed. One that was
+  running when the server restarted is marked interrupted. **Retry** carries on
+  from where it stopped, in the same conversation.
+- At most two drafts run at once (the `planning_max_concurrent_drafts` setting,
+  1 to 10). The rest wait their turn and start on their own.
+- A draft and the planning terminal never run at the same time. **Continue in
+  terminal** opens the draft's own conversation interactively, so nothing is
+  lost by switching.
+- The sessions list shows **N questions** on a session waiting on your answers,
+  and **drafting** while Claude writes.
+
+[Plane](plane.md) starts a draft for every story it picks up, with the story's
+brief in `.chief/prds/<session-name>/brief/`.
+
 Planning is behind the same guard as session creation: at least one Claude account has to be
 signed in (see [Claude authentication](claude-auth.md)) before an
 interactive `claude` can be started.

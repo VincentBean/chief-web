@@ -44,7 +44,7 @@ zero or when no Sentry token is configured.
 
 Navigation is client-side, so moving between pages does not reload the app.
 Keyboard shortcuts: press `g` then a letter to jump — `o` overview, `s`
-sessions, `p` pull requests, `r` repositories, `t` terminals, `,` settings, `n`
+sessions, `p` pull requests, `r` repositories, `y` Sentry, `l` [Plane](plane.md#the-plane-page), `t` terminals, `,` settings, `n`
 new session, `v` a [voice call](voice.md#making-a-call) when voice is on. On the sessions page `n` opens the new-session form and `/`
 focuses the filter box.
 

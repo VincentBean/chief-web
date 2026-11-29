@@ -22,7 +22,31 @@ export {
   PlanningService,
   type PlanningTerminals,
   type PlanningView,
+  type DraftLock,
   type StartPlanningInput,
   type VoiceAgentLock,
 } from './service.js';
+export {
+  type AnsweredQuestion,
+  answersPrompt,
+  DRAFT_HANDOVER_PROMPT,
+  type DraftPromptInput,
+  type DraftQuestion,
+  draftPlanningPrompt,
+  MAX_DRAFT_ANSWER_CHARS,
+  MAX_DRAFT_QUESTIONS,
+  parseDraftQuestions,
+  restartedDraftPrompt,
+  revisePrompt,
+} from './draft-prompts.js';
+export {
+  createPlanningDraftService,
+  DRAFT_TIMEOUT_MS,
+  type DraftAnswer,
+  type DraftHold,
+  type DraftLocks,
+  PlanningDraftService,
+  type PlanningDraftView,
+  type StartDraftInput,
+} from './drafts.js';
 export { EDIT_PROMPT_TEMPLATE, INIT_PROMPT_TEMPLATE } from './templates.js';

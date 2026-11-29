@@ -92,6 +92,29 @@ export const SETTING_KEYS = [
    */
   'sentry_base_url',
   /**
+   * How many headless planning drafts may run at once (headless planning A2).
+   * An absent row means 2; read through `getPlanningMaxConcurrentDrafts`.
+   */
+  'planning_max_concurrent_drafts',
+  /**
+   * The Plane integration (Plane B1), read and written through
+   * `settings/plane.ts`. The token is write-only over the API, exactly like
+   * `github_token`; an absent base URL means Plane's own cloud API, and the
+   * integration only picks stories up once `plane_enabled` is `1` and every
+   * id below is set.
+   */
+  'plane_token',
+  'plane_base_url',
+  'plane_workspace_slug',
+  'plane_project_id',
+  'plane_pickup_state_id',
+  'plane_in_progress_state_id',
+  'plane_review_state_id',
+  'plane_repository_id',
+  'plane_poll_interval_minutes',
+  'plane_picks_per_tick',
+  'plane_enabled',
+  /**
    * Voice calls (voice US-001). Both provider keys are write-only over the
    * API, exactly like `github_token`; every `voice_*` row is read through
    * `VOICE_FIELDS` in `settings/service.ts`, where an absent or unreadable
