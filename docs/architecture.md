@@ -132,7 +132,10 @@ re-applies nothing and never touches existing data.
 Sessions never run inside the server container. `docker compose build` also
 builds `runner/Dockerfile` and tags it `chief-web-runner:latest` (`RUNNER_IMAGE`);
 the server starts one container from it per session through the Docker socket,
-plus a short-lived one for each repository "Test connection".
+plus a short-lived one for each repository "Test connection", Claude login and
+Claude status probe. Compose also keeps one idle container of it running,
+`chief-web-runner-keepalive` (no network, no mounts, no chief-web label), only
+so that `docker system prune -a` never sees the image as unused and deletes it.
 
 The image ships git, OpenSSH, Node.js 22 and the Claude Code CLI (`claude`), and:
 

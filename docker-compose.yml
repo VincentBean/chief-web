@@ -63,19 +63,32 @@ services:
       # WARNING: this grants root-equivalent control of the host. See README.
       - /var/run/docker.sock:/var/run/docker.sock
 
-  # Image every session container (and the short-lived repository connection
-  # test) runs. It is never started by compose — the server spawns containers
-  # from it through the Docker socket — but it is part of the stack so that
-  # `docker compose build` produces it and tags it as RUNNER_IMAGE.
+  # Image every session container (and every short-lived helper: the
+  # repository connection test, the Claude login and status probes) runs. The
+  # server starts those itself through the Docker socket; this service is part
+  # of the stack so that `docker compose build` produces the image and tags it
+  # as RUNNER_IMAGE.
+  #
+  # It also runs, doing nothing, so that the image always has a running
+  # container. `docker system prune -a` deletes every image no container uses,
+  # so without this, pruning for disk space while no session is running deletes
+  # the runner, and every session, login and status check fails with "Unable to
+  # find image" until it is rebuilt. The image's default command is an idle
+  # `tail -f /dev/null`; the container has no network, no mounts and no
+  # chief-web label, so the server never adopts or reconciles it.
+  #
+  # After rebuilding the image, recreate this container too
+  # (`docker compose up -d --build runner`): otherwise it keeps the old image
+  # alive and the freshly tagged one is the unused image a prune deletes.
   runner:
     build:
       context: ./runner
       dockerfile: Dockerfile
     image: ${RUNNER_IMAGE:-chief-web-runner:latest}
-    # Built, never run by compose: the server starts containers from this image
-    # itself, one per session.
-    deploy:
-      replicas: 0
+    container_name: chief-web-runner-keepalive
+    restart: unless-stopped
+    network_mode: none
+    stop_grace_period: 1s
 
 volumes:
   # Named explicitly rather than <project>_<key>, so the name the server passes

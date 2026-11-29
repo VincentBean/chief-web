@@ -50,11 +50,16 @@ build.
 - **It says Not authenticated with an error next to it** (`docker: …`, `image
   not found`, a timeout): the *probe* could not run. chief-web fails closed — an
   unanswerable check is not a pass. Usually the runner image is missing
-  (`docker compose build runner`) or the Docker socket is unreachable. Fix that
+  (`docker compose up -d --build runner`) or the Docker socket is unreachable. Fix that
   and press **Check again** on the account.
 - **The login terminal shows nothing**: the login container did not start. Check
   `docker compose logs server` and that `RUNNER_IMAGE` exists locally
   (`docker image ls chief-web-runner`).
+- **"Unable to find image 'chief-web-runner:latest' locally … pull access
+  denied"**: the runner image is gone, almost always because
+  `docker system prune -a` ran while no container was using it. Rebuild it and
+  start the idle keepalive container that protects it from the next prune:
+  `docker compose up -d --build runner`.
 - The status is cached for 15 seconds (`CLAUDE_STATUS_CACHE_MS`) because each
   probe costs a container start; **Check again** and **Re-check all** ignore the
   cache.

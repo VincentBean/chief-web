@@ -184,8 +184,15 @@ leave it running in the background, and use `docker compose logs -f server` to
 watch the logs.
 
 The runner image installs the newest Claude Code release every time it is
-built. To update, run `docker compose build runner`. The rebuild only happens
-when a new release is out, and sessions started after it use the new version.
+built. To update, run `docker compose up -d --build runner`. The rebuild only
+happens when a new release is out, and sessions started after it use the new
+version.
+
+The runner service also runs one idle container, `chief-web-runner-keepalive`.
+It does nothing; it is there so the image is never "unused", which is what keeps
+`docker system prune -a` from deleting it while no session is running. Leave it
+running. `up -d --build runner` (rather than only `build runner`) is what moves
+it onto the image just built.
 
 ### 3. Log in
 

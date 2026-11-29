@@ -24,7 +24,8 @@ frontend to `web/dist`; `npm start` then serves both from a single port.
 ## The runner image and its browser
 
 `runner/Dockerfile` builds the image every session container runs
-(`docker compose build runner`). Since the feedback sessions it also carries a
+(`docker compose up -d --build runner`, which also moves the idle
+`chief-web-runner-keepalive` container onto the new image). Since the feedback sessions it also carries a
 headless Chromium (Alpine's `chromium`, plus `font-dejavu` and
 `font-liberation` for Latin text), which the agent and the operator share
 during a call. That makes the image **roughly 750 MB larger** (uncompressed):
