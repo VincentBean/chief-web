@@ -60,6 +60,7 @@ next poll, and its error is shown on the [Plane page](#the-plane-page).
 | The session's pull request opens | The story moves to **review**, then gets a comment linking the pull request with numbered steps for testing the change by hand. The steps are written by the [description pass](pr-descriptions.md#test-steps) from the diff and the finished stories' acceptance criteria. When that pass wrote none, the comment says so and asks you to check the change against the story. |
 | The session fails, is deleted, or finishes without a pull request, before it reached review | A comment saying why. **The status is left alone**, so you decide where the story goes. |
 | Creating the session failed three times | A comment saying chief-web gave up. The status is left alone. |
+| The [test story](testing.md) is done, or the session failed after one ran | Its screenshots, attached to the story, then a comment with what was tested, what passed and failed, what was fixed, and the screenshots inline. Posted once per report, before the review comment. See [On Plane](testing.md#on-plane). |
 
 chief-web never moves a story anywhere else, never edits its text, and never
 closes it. A session that becomes active again (a retried build, for example)

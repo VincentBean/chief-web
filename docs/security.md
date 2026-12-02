@@ -31,6 +31,14 @@
   container per session. **This grants the server root-equivalent control of the
   host.** This is accepted for a single-operator, self-hosted deployment; do not
   expose chief-web to untrusted users.
+- **A [test story](testing.md) gets a Docker daemon of its own, and by default
+  that daemon is privileged.** An agent that controls a privileged daemon can
+  start a container that mounts the host's disks, so during a test story the
+  agent is effectively root on the host. The sidecar never gets the host's
+  socket, lives for one iteration, listens only inside the session's network
+  namespace and drops inbound connections. Set `TEST_ENV_RUNTIME=sysbox-runc`
+  to run it unprivileged, or switch **Test in a running app** off in Settings.
+  See [Testing in a running app](testing.md#security).
 - The GitHub token is stored in plain text in the SQLite database, and repository
   SSH private keys in plain text on the data volume (`0600`): the server must be
   able to use both unattended, so protect the data volume rather than the values.
@@ -165,8 +173,12 @@ project.
   fetched without the key, and anything over 50 MB is skipped. Only Plane asset ids are downloaded; an image URL
   pasted into a story is linked in the brief, never fetched, so a story cannot
   make the server request an address of its choosing.
-- chief-web writes to Plane only to move a story to the two statuses you chose
-  and to post comments. If that is more than you want, leave the token unset.
+- chief-web writes to Plane only to move a story to the two statuses you chose,
+  to post comments, and to attach a [test story's](testing.md#on-plane)
+  screenshots. If that is more than you want, leave the token unset.
+- **Uploads never carry the key either.** A screenshot goes to the presigned
+  storage URL Plane hands back, without the key; only the calls that create the
+  attachment and mark it uploaded go to Plane's API with it.
 
 ## Voice calls
 

@@ -38,6 +38,13 @@ export interface PlaneIssue {
   readonly lastError: string | null;
   /** Setup attempts spent on creating its session. */
   readonly attempts: number;
+  /** The `reported_at` of the session's test report last posted on the story; `null` before any. */
+  readonly testReportPostedFor: string | null;
+  /**
+   * Screenshots of the report being posted that Plane already holds, as
+   * `{ "for": reportedAt, "assets": { file: assetId } }`; `null` when none.
+   */
+  readonly testReportAssets: string | null;
 }
 
 export interface CreatePlaneIssueInput {
@@ -58,6 +65,8 @@ export interface UpdatePlaneIssueInput {
   readonly endedCommentPosted?: boolean;
   readonly lastError?: string | null;
   readonly attempts?: number;
+  readonly testReportPostedFor?: string | null;
+  readonly testReportAssets?: string | null;
 }
 
 export function mapPlaneIssue(row: Row): PlaneIssue {
@@ -78,6 +87,8 @@ export function mapPlaneIssue(row: Row): PlaneIssue {
     endedCommentPosted: integer(row, 'ended_comment_posted') === 1,
     lastError: nullableText(row, 'last_error'),
     attempts: integer(row, 'attempts'),
+    testReportPostedFor: nullableText(row, 'test_report_posted_for'),
+    testReportAssets: nullableText(row, 'test_report_assets'),
   };
 }
 
@@ -136,6 +147,8 @@ export function updatePlaneIssue(db: Database, id: string, input: UpdatePlaneIss
   if (input.endedCommentPosted !== undefined) set('ended_comment_posted', flag(input.endedCommentPosted));
   if (input.lastError !== undefined) set('last_error', input.lastError);
   if (input.attempts !== undefined) set('attempts', input.attempts);
+  if (input.testReportPostedFor !== undefined) set('test_report_posted_for', input.testReportPostedFor);
+  if (input.testReportAssets !== undefined) set('test_report_assets', input.testReportAssets);
   if (sets.length > 0) {
     db.prepare(`UPDATE plane_issues SET ${sets.join(', ')} WHERE id = ?`).run(...values, id);
   }

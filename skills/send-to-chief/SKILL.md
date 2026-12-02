@@ -85,7 +85,7 @@ What the status means:
 
 | Status | Body | Tell the operator |
 | --- | --- | --- |
-| 200 | `{ "repository": { "id", "name", "githubSlug", "defaultBaseBranch", "openPullRequestDefault" } }` | Nothing yet — keep `id`, `name` and `defaultBaseBranch` for the next steps. |
+| 200 | `{ "repository": { "id", "name", "githubSlug", "defaultBaseBranch", "openPullRequestDefault" }, "testStory" }` | Nothing yet — keep `id`, `name` and `defaultBaseBranch` for the next steps, and `testStory` for step 3. An older chief-web sends no `testStory`; treat that as `false`. |
 | 400 `invalid_remote` | `{ "error", "message" }` | `origin` is not an SSH or HTTPS git remote chief-web can read (show them the remote URL). |
 | 401 `unauthorized` | `{ "error", "message" }` | The token is wrong, revoked or regenerated since it was copied. Generate a new one in chief-web under **Settings → API token** and update `CHIEF_WEB_API_TOKEN` in `.env`. Do not retry in a loop: failed attempts are rate limited. |
 | 404 `repository_not_found` | `{ "error", "message" }` | Quote `message`: no chief-web repository matches this remote. Add the repository in chief-web first (**Repositories → Add repository**), then run `/send-to-chief` again. |
@@ -104,7 +104,8 @@ ask before writing, or record it under `## Open Questions`.
 Make every story **small enough for one focused build iteration**: one coherent change that a
 coding agent can implement, test and commit in a single pass (roughly: one model, one route, one
 screen, one migration). Split anything bigger. Order the stories so each one builds on the
-ones before it — schema and backend first, then API, then UI, then docs.
+ones before it — schema and backend first, then API, then UI, then docs. When step 2 answered
+`"testStory": true`, end with the test story described [below](#the-test-story).
 
 ### Session name
 
@@ -121,7 +122,7 @@ chief-web parses the PRD and rejects it if a story cannot be read. Follow these 
   optional `## Goals`, then `## User Stories`.
 - Each story starts with a heading **exactly** like `### US-001: Title` — three `#`, `US-`, a
   three-digit number, a colon, a space, the title. Ids are unique and numbered `US-001`,
-  `US-002`, … in order.
+  `US-002`, … in order. The only other id is the test story's, `TEST-001`.
 - Directly under the heading, in this order:
   - `**Status:** todo` (always `todo` for a new PRD)
   - `**Priority:** <n>` — a whole number greater than 0, unique per story; use `1, 2, 3, …`
@@ -136,6 +137,32 @@ chief-web parses the PRD and rejects it if a story cannot be read. Follow these 
   `## Open Questions` after the last story.
 - Text inside fenced code blocks is ignored, so you may use them in descriptions, but never put
   a story or its checklist in one.
+
+### The test story
+
+When step 2 answered `"testStory": true`, end the PRD with one more story that tries the
+finished change in the running app — if the app can be run and a user could see the change in
+it (a web app, an API, a command-line tool). chief-web recognises it by its id, runs it after
+every other story is built and merged, gives its agent a Docker daemon and a browser, lets it fix
+what it finds broken, and shows its findings and screenshots on the session page (and posts them
+on the Plane story when the session has one). Leave it out when there is nothing to run or
+nothing a user could notice (a library-only refactor, CI, documentation), and say why in one line
+under `## Non-Goals`. When step 2 answered `false`, or nothing, never write one.
+
+Write it after every other story, with a priority one higher than the last one:
+
+- The heading is exactly `### TEST-001: Test the change in the running app`; that id is how
+  chief-web recognises it. Never more than one.
+- `**Description:** As the reviewer, I want the finished change tried in the running app, with
+  screenshots, so that I know it works before I read the code.`
+- The first criterion says how the app is started, as this repository describes it (README,
+  compose files, Makefile, package scripts) — look it up; say so when the repository does not.
+- Then one criterion per scenario: what a person does and what they should see, in the app's
+  own words (pages, buttons, messages, responses), covering every change a user can see,
+  error states included. Name the data a scenario needs and where it comes from (seeders,
+  fixtures, factories).
+- The last criterion is `- [ ] Every scenario has a screenshot, and the test report is written`.
+- No real credentials, production URLs or personal data.
 
 ### Worked example
 
@@ -186,6 +213,18 @@ list, honouring the filters that are applied on screen.
 - [ ] The button is hidden when the list is empty
 - [ ] Typecheck passes
 
+### TEST-001: Test the change in the running app
+**Status:** todo
+**Priority:** 4
+**Description:** As the reviewer, I want the finished change tried in the running app, with screenshots, so that I know it works before I read the code.
+
+**Acceptance Criteria:**
+- [ ] The app runs locally as the README describes: `docker compose up -d`, then `npm run dev`, with the demo seed data
+- [ ] On the invoice list, filtered to "unpaid", **Export CSV** downloads a file whose rows are exactly the unpaid invoices on screen
+- [ ] A customer name containing a comma ("Smith, Jones & Co") comes out as one quoted column
+- [ ] With a filter that matches nothing, the list is empty and the button is not shown
+- [ ] Every scenario has a screenshot, and the test report is written
+
 ## Non-Goals
 
 - No Excel (.xlsx) export.
@@ -212,7 +251,9 @@ Before sending anything, show the operator:
 - **Base branch:** the repository's `defaultBaseBranch`, unless the operator chose another
 - **PR target:** `develop` when the base branch is `develop`, otherwise `main` (chief-web
   accepts only `develop` or `main`)
-- **Stories:** each story's id, title and number of acceptance criteria, in priority order
+- **Stories:** each story's id, title and number of acceptance criteria, in priority order —
+  `TEST-001` last when there is one, or one line saying why there is no test story when
+  `testStory` was `true`
 - **Start:** one of
   - "stays pending — nothing builds until you start it" — the default, whenever the operator
     did not explicitly ask to start or build it (see [When to start](#when-to-start)); you may

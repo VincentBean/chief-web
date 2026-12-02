@@ -62,6 +62,8 @@ export const SETTING_KEYS = [
    * feature ships enabled and the row only ever records a deliberate "off".
    */
   'conflict_fix_enabled',
+  // Whether planners add a final test story and test stories get Docker (docs/testing.md).
+  'test_in_running_app',
   /**
    * Sentry auth token used to poll issues and resolve them again (US-002).
    * Write-only over the API, exactly like `github_token`.

@@ -217,6 +217,8 @@ export interface AppSettings {
   readonly prConflictIntervalMinutes: number;
   /** Whether the merge conflict fixer may scan and push at all. */
   readonly conflictFixEnabled: boolean;
+  /** Whether planners add a final test story and test stories get Docker (docs/testing.md). */
+  readonly testInRunningApp: boolean;
   /** Model the planning terminal runs on; `null` leaves the CLI to choose. */
   readonly planningModel: AgentModel | null;
   /** Model each build iteration runs on; `null` leaves the CLI to choose. */
@@ -272,6 +274,7 @@ export interface AppSettingsUpdate {
   readonly prSyncIntervalMinutes?: number;
   readonly prConflictIntervalMinutes?: number;
   readonly conflictFixEnabled?: boolean;
+  readonly testInRunningApp?: boolean;
   /** `null` hands the choice back to the CLI; omitted leaves the stored value. */
   readonly planningModel?: AgentModel | null;
   readonly buildModel?: AgentModel | null;
@@ -642,6 +645,20 @@ export function getPrConflictIntervalMs(
  */
 export function getConflictFixEnabled(db: Database): boolean {
   return getSetting(db, 'conflict_fix_enabled') !== '0';
+}
+
+/**
+ * Whether a session's app is tested in a running copy before its pull request
+ * (docs/testing.md): the planners add a final test story, and a test story
+ * gets a Docker daemon of its own. On unless deliberately switched off, like
+ * {@link getConflictFixEnabled}.
+ *
+ * Read when a prompt is written and when a test story starts, so switching it
+ * off stops the next planner from adding one and the next test from getting
+ * Docker; a test story already in a PRD still runs, without it.
+ */
+export function getTestInRunningApp(db: Database): boolean {
+  return getSetting(db, 'test_in_running_app') !== '0';
 }
 
 /**
@@ -1247,6 +1264,7 @@ export function readAppSettings(db: Database, config: Config): AppSettings {
     prSyncIntervalMinutes: Math.round(getPrSyncIntervalMs(db, config) / MS_PER_MINUTE),
     prConflictIntervalMinutes: Math.round(getPrConflictIntervalMs(db, config) / MS_PER_MINUTE),
     conflictFixEnabled: getConflictFixEnabled(db),
+    testInRunningApp: getTestInRunningApp(db),
     planningModel: getPlanningModel(db),
     buildModel: getBuildModel(db),
     reviewModel: getReviewModel(db),
@@ -1326,6 +1344,10 @@ export function updateAppSettings(
     // choice and not just the absence of one.
     if (update.conflictFixEnabled !== undefined) {
       setSetting(db, 'conflict_fix_enabled', update.conflictFixEnabled ? '1' : '0');
+    }
+
+    if (update.testInRunningApp !== undefined) {
+      setSetting(db, 'test_in_running_app', update.testInRunningApp ? '1' : '0');
     }
 
     // For every model `null` clears the row, which is what "let the CLI

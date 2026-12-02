@@ -18,4 +18,5 @@ export * from './stats.js';
 export { type Database, nowIso, withTransaction } from './sqlite.js';
 export * from './stories.js';
 export * from './story-dependencies.js';
+export * from './test-reports.js';
 export * from './voice.js';

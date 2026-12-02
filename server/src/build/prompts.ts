@@ -67,6 +67,11 @@ export interface AgentPromptInput {
    * is told to commit there; absent, it works in `/workspace/repo` as always.
    */
   readonly worktree?: { readonly dir: string; readonly branch: string } | null;
+  /**
+   * The test story's own section (docs/testing.md), placed right after the
+   * finishing rules it partly overrides; absent for every other story.
+   */
+  readonly testSection?: string | null;
 }
 
 /**
@@ -235,6 +240,8 @@ reached the kernel kills processes at random, you among them.
 - Anything you start and leave running is stopped when your iteration ends; database servers are
   the exception.`,
   );
+
+  if (input.testSection != null && input.testSection !== '') sections.push(input.testSection);
 
   const context = prdContext(input.prd);
   if (context !== null) {

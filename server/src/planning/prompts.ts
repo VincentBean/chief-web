@@ -55,6 +55,11 @@ export interface PlanningPromptInput {
    * conversation plans a fix for it rather than asking what to build.
    */
   readonly feedback?: string | null | undefined;
+  /**
+   * Whether the PRD should end with the test story (docs/testing.md):
+   * "Test in a running app" in Settings. Absent means no.
+   */
+  readonly testStory?: boolean | undefined;
 }
 
 /** What a feedback session's context slot says instead of chief's default sentence. */
@@ -78,14 +83,15 @@ export function initPlanningPrompt(input: PlanningPromptInput): string {
     '{{PRD_DIR}}',
     containerPrdDir(input.sessionName),
   ).replaceAll('{{CONTEXT}}', planningContext(input));
-  return prompt + formatRules(input.sessionName);
+  return prompt + formatRules(input.sessionName) + (input.testStory === true ? testStoryRules() : '');
 }
 
 /** chief's edit prompt, used once `prd.md` exists. */
-export function editPlanningPrompt(sessionName: string): string {
+export function editPlanningPrompt(sessionName: string, testStory = false): string {
   return (
     EDIT_PROMPT_TEMPLATE.replaceAll('{{PRD_DIR}}', containerPrdDir(sessionName)) +
-    formatRules(sessionName)
+    formatRules(sessionName) +
+    (testStory ? testStoryRules() : '')
   );
 }
 
@@ -122,7 +128,8 @@ written exactly like this, with no extra fields between the heading and the crit
 Rules chief-web enforces when it reads the file:
 
 - Story headings are \`### US-xxx: Title\` with a three-digit, unique id. Never renumber an id that
-  is already in the file.
+  is already in the file. The one exception is the test story, \`### TEST-001: …\`.
+  Write one only when the rules for it are given below.
 - \`**Status:**\` is one of \`todo\`, \`in-progress\` or \`done\`. Write \`todo\` for every new story.
 - \`**Priority:**\` is a number greater than 0, lowest first, and no two stories share one.
 - Acceptance criteria are checkboxes — \`- [ ]\` for outstanding, \`- [x]\` for already done — and
@@ -131,12 +138,59 @@ Rules chief-web enforces when it reads the file:
 }
 
 /**
+ * The test story (docs/testing.md): what it is, when a PRD gets one, and its
+ * exact shape. chief-web recognises it by its id, runs it after every other
+ * story, gives it a Docker daemon and a browser, and posts what it finds.
+ * Exported for `send-to-chief`'s copy of the same rules to be checked against.
+ */
+export function testStoryRules(): string {
+  return `
+
+---
+
+## chief-web: end with a test story
+
+End the PRD with one more story that tries the finished change in the running app, when the app
+can be run and a user could see the change in it: a web app, an API, a command-line tool. chief-web
+runs it after every other story is built and merged, gives its agent a Docker daemon and a browser,
+lets it fix what it finds broken, and posts its findings and screenshots for the people reviewing
+the work. Leave it out when there is nothing to run or nothing a user could notice (a library-only
+refactor, CI, documentation, a schema nothing reads yet), and say why in one line under
+\`## Non-Goals\`.
+
+Write it after every other story, with a priority one higher than the last one, exactly like this:
+
+\`\`\`markdown
+### TEST-001: Test the change in the running app
+**Status:** todo
+**Priority:** 6
+**Description:** As the reviewer, I want the finished change tried in the running app, with screenshots, so that I know it works before I read the code.
+
+**Acceptance Criteria:**
+- [ ] The app runs locally as the repository describes: <the compose file, script or commands you found>
+- [ ] <A scenario: what a user does, and what they should see>
+- [ ] <One criterion per scenario, covering every change a user can see, error states included>
+- [ ] Every scenario has a screenshot, and the test report is written
+\`\`\`
+
+- The id is exactly \`TEST-001\`; that is how chief-web recognises it. Never more than one.
+- Scenarios say what a person does and sees, in the app's own words — pages, buttons, messages,
+  responses — not functions or files.
+- Name how the app is started when the repository says (README, compose files, Makefile, package
+  scripts); when it does not, say that, so the agent knows to work it out.
+- Name the data a scenario needs (an account with two unpaid invoices) and where it comes from:
+  the project's seeders, fixtures or factories.
+- No real credentials, production URLs or personal data.`;
+}
+
+/**
  * The planning prompt for `mode`, plus {@link feedbackBlock} when the session
  * has feedback — in both modes, so a conversation resumed once a PRD exists
  * still knows what it is fixing.
  */
 export function planningPrompt(mode: PrdPlanningMode, input: PlanningPromptInput): string {
-  const body = mode === 'edit' ? editPlanningPrompt(input.sessionName) : initPlanningPrompt(input);
+  const body =
+    mode === 'edit' ? editPlanningPrompt(input.sessionName, input.testStory === true) : initPlanningPrompt(input);
   const feedback = sessionFeedback(input);
   return feedback === null ? body : body + feedbackBlock(feedback, input.sessionName);
 }

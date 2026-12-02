@@ -43,6 +43,11 @@ background, instead of babysitting one terminal per feature.
   git worktree, merged back into the session branch as they finish — up to
   three at a time by default, configurable per session.
   [Parallel stories](docs/build-loop.md#parallel-stories)
+- **Tries the change in the running app.** The last story of a PRD starts the
+  app the way your README says, with a Docker daemon of its own, clicks through
+  the change in a headless browser, fixes what it finds broken, and reports
+  with screenshots, on the session and on its Plane story.
+  [Testing in a running app](docs/testing.md)
 - **Runs several builds at once.** Each one gets its own container, clone and
   branch. Anything over your limit waits in a queue. Closing the tab or
   restarting the server does not stop them.
@@ -315,6 +320,7 @@ The rest of the manual is in [`docs/`](docs/):
 | [Merge conflict fixer](docs/merge-conflicts.md) | how conflicts get resolved, and what letting it push means |
 | [Sentry auto-fixer](docs/sentry.md) | linking a project, approving proposed fix plans, and what gets fixed |
 | [Plane](docs/plane.md) | picking up Plane stories, the three statuses, and what is written back |
+| [Testing in a running app](docs/testing.md) | the test story: its Docker daemon and browser, the report and screenshots, and what the privileged sidecar means |
 | [Web interface](docs/interface.md) | the pages, the shortcuts, the settings |
 | [Voice calls](docs/voice.md) | setting up a call with chief, what it can do by voice, providers and costs, privacy and latency |
 | [Claude authentication](docs/claude-auth.md) | Claude accounts: adding, removing, the automatic choice, the default, usage, failover, upgrading from one login |

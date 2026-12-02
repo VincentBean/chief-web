@@ -4,6 +4,7 @@ export {
   type DecisionPromptInput,
   DEFAULT_CONTEXT,
   editPlanningPrompt,
+  testStoryRules,
   FEEDBACK_BLOCK_HEADING,
   FEEDBACK_CONTEXT,
   initPlanningPrompt,

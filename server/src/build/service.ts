@@ -53,10 +53,12 @@ import {
   type PrdStory,
   prdPathFor,
   progressPathFor,
+  isTestStory,
   readPrdDocument,
   setStoryStatus,
 } from '../prd/index.js';
 import {
+  CONTAINER_REPO_DIR,
   isCloned,
   type SessionContainers,
   sessionPrdFile,
@@ -92,6 +94,7 @@ import { describePlan, normalizePlan, parseDependencyAnswer, type RawPlan, seque
 import { agentPrompt, dependencyAnalysisPrompt } from './prompts.js';
 import type { AgentResult, AgentRunner, StoryWorkspaceRecovery } from './runner.js';
 import { RUNNER_WORKSPACE_DIR } from '../runner/index.js';
+import { type PreparedTestRun, TEST_STORY_MIN_TIMEOUT_MS, type TestRunHooks } from '../testrun/index.js';
 import type { VoiceEventSink } from '../voice/events.js';
 
 /**
@@ -590,6 +593,12 @@ export class BuildService {
      * decisions existed.
      */
     private readonly decisions: DecisionWatcher | null = null,
+    /**
+     * A test story's extras (docs/testing.md): its Docker daemon, its browser,
+     * its prompt section and its report. `null` runs a test story like any
+     * other story, without them.
+     */
+    private readonly testRuns: TestRunHooks | null = null,
   ) {
     this.merger = new StoryMerger(config, db, runner);
     // Sessions are the one kind this service starts itself; reviews and
@@ -1879,11 +1888,15 @@ export class BuildService {
     if (advisor.dropped !== null) log.write(`${advisor.dropped}\n`);
     const effort = effortFor(this.db, getSession(this.db, session.id) ?? session);
     if (effort !== null) log.write(`Thinking effort: ${effort.level} (${effort.source})\n`);
-    const timeoutMs = getAgentTimeoutMs(this.db, this.config);
+    // A test story (docs/testing.md) gets its Docker daemon and browser here,
+    // and a budget long enough to bring a dev environment up.
+    const testRun = await this.prepareTestRun(session, story, containerId, workspace.story?.workingDir, log);
+    const timeoutMs = testTimeout(getAgentTimeoutMs(this.db, this.config), testRun);
     // Asking works per story (US-010): a config and an ask directory of the
     // story's own, and a clock that stops while only this agent waits.
     const deadline = this.decisions === null ? null : new ExecDeadline(timeoutMs);
-    const mcpConfigFile = (await this.decisions?.prepare(session.id, containerId, storyId)) ?? null;
+    const mcpConfigFile =
+      (await this.decisions?.prepare(session.id, containerId, storyId, testRun?.mcpServers)) ?? null;
     let agentEnded = false;
 
     let result: AgentResult;
@@ -1903,6 +1916,7 @@ export class BuildService {
             workspace.story === null || workspace.branch === null
               ? null
               : { dir: workspace.story.workingDir, branch: workspace.branch },
+          testSection: testRun?.prompt(mcpConfigFile !== null) ?? null,
         }),
         timeoutMs,
         model: buildModel,
@@ -1911,6 +1925,7 @@ export class BuildService {
         mcpConfigFile,
         deadline,
         story: workspace.story,
+        env: testRun?.env ?? null,
         onOutput: (text) => log.write(text),
         onToolCall: (call) => {
           if (call.name !== ASK_OPERATOR_TOOL) return;
@@ -1934,6 +1949,7 @@ export class BuildService {
       // Only this story's question goes with it; its siblings' still stand.
       agentEnded = true;
       this.decisions?.abandon(session.id, storyId);
+      await this.finishTestRun(session, story, testRun, log);
       log.end(null);
       await giveUp();
       if (state.stopping || state.holdUntil !== null) return { code: 'interrupted' };
@@ -1946,6 +1962,7 @@ export class BuildService {
 
     agentEnded = true;
     this.decisions?.abandon(session.id, storyId);
+    await this.finishTestRun(session, story, testRun, log);
 
     // Held while this agent ran — by another session, or by a sibling story
     // that was refused — and so signalled: its output is not evidence.
@@ -2085,11 +2102,14 @@ export class BuildService {
     // session row, so an effort changed mid-build lands at the next iteration.
     const effort = effortFor(this.db, getSession(this.db, session.id) ?? session);
     if (effort !== null) log.write(`Thinking effort: ${effort.level} (${effort.source})\n`);
+    // A test story (docs/testing.md) gets its Docker daemon and browser here,
+    // and a budget long enough to bring a dev environment up.
+    const testRun = await this.prepareTestRun(session, story, state.containerId, workspace.story?.workingDir, log);
     // Read per iteration, so a timeout changed on the settings page applies to
     // the next one without a restart (US-019). The agent is told the same
     // number it is held to: it is the only one of the two that can decide not
     // to start a full-suite run with four minutes left.
-    const timeoutMs = getAgentTimeoutMs(this.db, this.config);
+    const timeoutMs = testTimeout(getAgentTimeoutMs(this.db, this.config), testRun);
     // The budget as a clock that can be stopped (decisions US-004): the time
     // the agent spends waiting for an answer is not time it spent working, so
     // it is not charged to the iteration. Without a watcher there is nothing
@@ -2098,7 +2118,8 @@ export class BuildService {
     // Written one line above the launch, like the model and the effort: the
     // file carries the answer timeout, and a `null` here is an iteration that
     // simply has no way to ask.
-    const mcpConfigFile = (await this.decisions?.prepare(session.id, state.containerId)) ?? null;
+    const mcpConfigFile =
+      (await this.decisions?.prepare(session.id, state.containerId, undefined, testRun?.mcpServers)) ?? null;
     let result: AgentResult;
     try {
       result = await this.runner.run({
@@ -2116,6 +2137,7 @@ export class BuildService {
             workspace.story === null || workspace.branch === null
               ? null
               : { dir: workspace.story.workingDir, branch: workspace.branch },
+          testSection: testRun?.prompt(mcpConfigFile !== null) ?? null,
         }),
         timeoutMs,
         model: buildModel,
@@ -2124,6 +2146,7 @@ export class BuildService {
         mcpConfigFile,
         deadline,
         story: workspace.story,
+        env: testRun?.env ?? null,
         onOutput: (text) => log.write(text),
         onToolCall: (call) => {
           if (call.name !== ASK_OPERATOR_TOOL) return;
@@ -2144,11 +2167,13 @@ export class BuildService {
       // The question dies with the iteration that asked it, however that
       // iteration ended (decisions US-007).
       this.decisions?.abandon(session.id);
+      await this.finishTestRun(session, story, testRun, log);
       log.end(null);
       await this.abandonWorktree(session, state, workspace);
       throw cause;
     }
     this.decisions?.abandon(session.id);
+    await this.finishTestRun(session, story, testRun, log);
 
     // The hold went up under this iteration because *another* session was
     // refused (US-005), and the agent was signalled off the machine to make
@@ -2641,7 +2666,53 @@ export class BuildService {
       stories: stories.length,
     });
     this.events?.publish({ kind: 'build.finished', sessionId: session.id, name: session.name, stories: stories.length });
+    // Every story is merged, the test story included: the images it pulled
+    // are not needed again. Never throws.
+    await this.testRuns?.discard(session.id);
     await this.completion.complete(session, stories);
+  }
+
+  /**
+   * A test story's extras (docs/testing.md), or `null` for any other story,
+   * or when there is nothing to give them. Never throws: a test that could
+   * not be prepared still runs, as an ordinary story would.
+   */
+  private async prepareTestRun(
+    session: Session,
+    story: Story,
+    containerId: string,
+    workingDir: string | undefined,
+    log: Pick<BuildLogWriter, 'write'>,
+  ): Promise<PreparedTestRun | null> {
+    if (this.testRuns === null || !isTestStory(story.storyId)) return null;
+    try {
+      return await this.testRuns.prepare({
+        session,
+        story,
+        containerId,
+        workingDir: workingDir ?? CONTAINER_REPO_DIR,
+        write: (text) => log.write(text),
+      });
+    } catch (cause) {
+      log.write(`Could not prepare the test environment: ${describe(cause)}\n`);
+      logger.warn('could not prepare a test story', { session: session.id, story: story.storyId, error: describe(cause) });
+      return null;
+    }
+  }
+
+  /** Tears a test story's environment down and stores its report. Never throws. */
+  private async finishTestRun(
+    session: Session,
+    story: Story,
+    prepared: PreparedTestRun | null,
+    log: Pick<BuildLogWriter, 'write'>,
+  ): Promise<void> {
+    if (prepared === null || this.testRuns === null) return;
+    try {
+      await this.testRuns.finish({ session, story, prepared, write: (text) => log.write(text) });
+    } catch (cause) {
+      logger.warn('could not finish a test story', { session: session.id, story: story.storyId, error: describe(cause) });
+    }
   }
 
   /**
@@ -3236,8 +3307,9 @@ export function createBuildService(
   hold: UsageLimitHold = new UsageLimitHold(db),
   events: VoiceEventSink | null = null,
   decisions: DecisionWatcher | null = null,
+  testRuns: TestRunHooks | null = null,
 ): BuildService {
-  return new BuildService(config, db, containers, runner, completion, logs, hold, events, decisions);
+  return new BuildService(config, db, containers, runner, completion, logs, hold, events, decisions, testRuns);
 }
 
 /**
@@ -3337,6 +3409,11 @@ const ANALYSIS_ITERATION = 0;
 
 /** The analysis agent's own fixed budget (async stories US-005). */
 export const DEPENDENCY_ANALYSIS_TIMEOUT_MS = 30 * 60_000;
+
+/** A test story's budget: the iteration timeout, but never less than {@link TEST_STORY_MIN_TIMEOUT_MS}. */
+function testTimeout(timeoutMs: number, testRun: PreparedTestRun | null): number {
+  return testRun === null ? timeoutMs : Math.max(timeoutMs, TEST_STORY_MIN_TIMEOUT_MS);
+}
 
 /** The build log's account of what a run cleared before it started (async stories US-011). */
 function recoveryLines(recovery: StoryWorkspaceRecovery, reset: readonly Story[]): string[] {

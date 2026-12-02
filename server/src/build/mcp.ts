@@ -58,6 +58,12 @@ export interface BuildMcpConfigOptions {
   readonly file?: string;
   /** Only `__fixtures__` and tests swap the argv. */
   readonly command?: readonly string[];
+  /**
+   * More servers for this one iteration, by name: a test story's browser
+   * (docs/testing.md). `chief` is always the one above; a server of that
+   * name here is ignored.
+   */
+  readonly extraServers?: Readonly<Record<string, unknown>>;
 }
 
 /**
@@ -69,8 +75,11 @@ export const ASK_CALL_TIMEOUT_MARGIN_MS = 5 * 60_000;
 /** The `--mcp-config` JSON: one stdio server, with `ask_operator` turned on. */
 export function buildMcpConfig(options: BuildMcpConfigOptions): string {
   const argv = options.command ?? CHIEF_MCP_COMMAND;
+  const extra = { ...(options.extraServers ?? {}) };
+  delete extra['chief'];
   return JSON.stringify({
     mcpServers: {
+      ...extra,
       chief: {
         type: 'stdio',
         command: argv[0] as string,

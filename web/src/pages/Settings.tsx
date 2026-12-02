@@ -83,6 +83,7 @@ export function Settings() {
   const [prSyncInterval, setPrSyncInterval] = useState('15');
   const [conflictInterval, setConflictInterval] = useState('30');
   const [conflictFixEnabled, setConflictFixEnabled] = useState(true);
+  const [testInRunningApp, setTestInRunningApp] = useState(true);
   /** null = follow the default account (US-013), for both pickers. */
   const [prAutomationAccount, setPrAutomationAccount] = useState<string | null>(null);
   const [sentryAccount, setSentryAccount] = useState<string | null>(null);
@@ -143,6 +144,7 @@ export function Settings() {
     setPrSyncInterval(String(loaded.prSyncIntervalMinutes));
     setConflictInterval(String(loaded.prConflictIntervalMinutes));
     setConflictFixEnabled(loaded.conflictFixEnabled);
+    setTestInRunningApp(loaded.testInRunningApp);
     setPrAutomationAccount(loaded.prAutomationClaudeAccountId);
     setSentryAccount(loaded.sentryClaudeAccountId);
     setPlanningModel(loaded.planningModel ?? '');
@@ -229,6 +231,7 @@ export function Settings() {
       prSyncIntervalMinutes: syncInterval,
       prConflictIntervalMinutes: conflictScan,
       conflictFixEnabled,
+      testInRunningApp,
       prAutomationClaudeAccountId: stillListed(prAutomationAccount),
       sentryClaudeAccountId: stillListed(sentryAccount),
       planningModel: asModel(planningModel),
@@ -386,6 +389,7 @@ export function Settings() {
     prSyncInterval !== String(settings.prSyncIntervalMinutes) ||
     conflictInterval !== String(settings.prConflictIntervalMinutes) ||
     conflictFixEnabled !== settings.conflictFixEnabled ||
+    testInRunningApp !== settings.testInRunningApp ||
     prAutomationAccount !== settings.prAutomationClaudeAccountId ||
     sentryAccount !== settings.sentryClaudeAccountId ||
     planningModel !== (settings.planningModel ?? '') ||
@@ -512,6 +516,19 @@ export function Settings() {
               <input id="agent-timeout" name="agent-timeout" type="number" min={1} max={720} step={1} value={agentTimeout} onChange={(event) => setAgentTimeout(event.target.value)} className="field__input field__input--narrow" />
               <p className="field__hint">One agent iteration is cut short after this; it counts as one of the three attempts a story gets.</p>
             </div>
+          </div>
+          <div className="field">
+            <label className="checkbox">
+              <input type="checkbox" checked={testInRunningApp} onChange={(event) => setTestInRunningApp(event.target.checked)} />
+              Test in a running app
+            </label>
+            <p className="field__hint">
+              Planners end each PRD with a <code className="mono">TEST-001</code> story when the app can be run. That story
+              runs last, with a Docker daemon of its own and a headless browser: it starts the app the way the repository
+              describes, tries the change, fixes what it finds broken, and reports with screenshots, on the session and on
+              its Plane story. It gets at least an hour. The daemon runs in a privileged container; see the security notes in{' '}
+              <code className="mono">docs/testing.md</code>.
+            </p>
           </div>
         </Panel>
 

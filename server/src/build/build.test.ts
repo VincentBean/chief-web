@@ -90,6 +90,13 @@ import {
 } from './runner.js';
 import { BUILD_MCP_CONFIG_FILE, storyAskDir, storyMcpConfigFile } from './mcp.js';
 import { type BuildCompletion, BuildError, createBuildService, MAX_DECISION_ANSWER_CHARS } from './service.js';
+import {
+  type PreparedTestRun,
+  TEST_STORY_MIN_TIMEOUT_MS,
+  type TestRunFinish,
+  type TestRunHooks,
+  type TestRunStart,
+} from '../testrun/index.js';
 
 const PRD = `# PRD: Demo
 
@@ -4504,5 +4511,145 @@ describe('story worktrees (async stories US-006)', () => {
       // Without a story it is still the whole session: the restart sweep.
       assert.ok((agentSignalSpec('session-1', 'TERM').cmd[2] ?? '').includes('/tmp/.chief-build/session-1*.pid'));
     });
+  });
+});
+
+describe('the test story in the build loop (docs/testing.md)', () => {
+  /** US-001 at 2 and TEST-001 at 1: the test story must still run last. */
+  const TESTED_PRD = `# PRD: Demo
+
+## Introduction
+
+A feature with a test story.
+
+### TEST-001: Test the change in the running app
+**Status:** todo
+**Priority:** 1
+**Description:** As the reviewer, I want it tried.
+
+**Acceptance Criteria:**
+- [ ] Every scenario has a screenshot, and the test report is written
+
+### US-001: Build it
+**Status:** todo
+**Priority:** 2
+**Description:** As a user, I want it.
+
+**Acceptance Criteria:**
+- [ ] It works
+`;
+
+  /** Records the loop's calls; the environment always starts. */
+  class FakeTestRuns implements TestRunHooks {
+    readonly calls: string[] = [];
+    readonly attempts: number[] = [];
+    failPrepare = false;
+    private runs = 0;
+    prepare(start: TestRunStart): Promise<PreparedTestRun> {
+      this.calls.push(`prepare ${start.story.storyId} in ${start.workingDir}`);
+      if (this.failPrepare) return Promise.reject(new Error('docker is down'));
+      return Promise.resolve({
+        env: ['DOCKER_HOST=tcp://127.0.0.1:2375'],
+        mcpServers: { playwright: { type: 'stdio', command: 'playwright-mcp', args: [] } },
+        prompt: (browser) => `\n\n## TEST SECTION browser=${String(browser)}`,
+        dockerStarted: true,
+        attempt: ++this.runs,
+      });
+    }
+    finish(finish: TestRunFinish): Promise<null> {
+      this.calls.push(`finish ${finish.story.storyId}`);
+      this.attempts.push(finish.prepared.attempt);
+      return Promise.resolve(null);
+    }
+    discard(sessionId: string): Promise<void> {
+      this.calls.push(`discard ${sessionId}`);
+      return Promise.resolve();
+    }
+  }
+
+  const storyOf = (invocation: AgentInvocation) => /"id": "([A-Z]+-\d+)"/.exec(invocation.prompt)?.[1] ?? '';
+
+  function testedService(world: World, testRuns: FakeTestRuns) {
+    return createBuildService(
+      world.config,
+      world.db,
+      world.containers,
+      world.runner,
+      undefined,
+      createBuildLogStore(world.config, world.db),
+      undefined,
+      null,
+      null,
+      testRuns,
+    );
+  }
+
+  it('runs the test story last, with Docker, its prompt section and an hour at least', async () => {
+    const world = new World(TESTED_PRD);
+    const testRuns = new FakeTestRuns();
+    world.runner.behaviour = (invocation) => {
+      world.markDone(storyOf(invocation));
+      world.runner.commit();
+    };
+    const builds = testedService(world, testRuns);
+    await builds.start(world.session.id);
+    await builds.whenIdle(world.session.id);
+
+    assert.equal(world.error(), null);
+    assert.equal(world.status(), 'finished');
+    const [build, test] = world.runner.invocations;
+    assert.deepEqual([build, test].map((invocation) => invocation && storyOf(invocation)), ['US-001', 'TEST-001']);
+
+    assert.equal(build?.env ?? null, null);
+    assert.doesNotMatch(build?.prompt ?? '', /TEST SECTION/);
+    assert.deepEqual(test?.env, ['DOCKER_HOST=tcp://127.0.0.1:2375']);
+    assert.match(test?.prompt ?? '', /TEST SECTION browser=false/, 'no decisions, so no MCP config and no browser');
+    assert.ok((test?.timeoutMs ?? 0) >= TEST_STORY_MIN_TIMEOUT_MS);
+    assert.ok((build?.timeoutMs ?? Infinity) < TEST_STORY_MIN_TIMEOUT_MS);
+
+    assert.deepEqual(testRuns.calls, [
+      `prepare TEST-001 in ${CONTAINER_REPO_DIR}`,
+      'finish TEST-001',
+      `discard ${world.session.id}`,
+    ]);
+  });
+
+  it('finishes every attempt of a test story that is retried, also one that committed a fix', async () => {
+    const world = new World(TESTED_PRD);
+    const testRuns = new FakeTestRuns();
+    let testAttempts = 0;
+    world.runner.behaviour = (invocation) => {
+      const id = storyOf(invocation);
+      // The first test attempt finds a bug, commits a fix and leaves the story open.
+      if (id !== 'TEST-001' || ++testAttempts > 1) world.markDone(id);
+      world.runner.commit();
+    };
+    const builds = testedService(world, testRuns);
+    await builds.start(world.session.id);
+    await builds.whenIdle(world.session.id);
+
+    assert.equal(world.status(), 'finished');
+    assert.deepEqual(testRuns.attempts, [1, 2]);
+    assert.equal(testRuns.calls.filter((call) => call.startsWith('prepare')).length, 2);
+  });
+
+  it('still runs the test story when its environment cannot be prepared', async () => {
+    const world = new World(TESTED_PRD);
+    const testRuns = new FakeTestRuns();
+    testRuns.failPrepare = true;
+    world.runner.behaviour = (invocation) => {
+      world.markDone(storyOf(invocation));
+      world.runner.commit();
+    };
+    const builds = testedService(world, testRuns);
+    await builds.start(world.session.id);
+    await builds.whenIdle(world.session.id);
+
+    assert.equal(world.status(), 'finished');
+    const test = world.runner.invocations.at(-1);
+    assert.equal(test && storyOf(test), 'TEST-001');
+    assert.equal(test?.env ?? null, null);
+    assert.doesNotMatch(test?.prompt ?? '', /TEST SECTION/);
+    assert.ok(!testRuns.calls.includes('finish TEST-001'), 'nothing prepared, nothing to finish');
   });
 });

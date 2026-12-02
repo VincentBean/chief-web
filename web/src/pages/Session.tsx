@@ -19,6 +19,7 @@ import {
   fetchBuild,
   fetchPlanning,
   fetchPrd,
+  fetchTestReport,
   fetchSession,
   fetchSettings,
   leaveQueue,
@@ -50,6 +51,10 @@ import {
   stopBuild,
   stopPlanning,
   type Story,
+  type StoredTestReport,
+  type TestOutcome,
+  type TestReport,
+  testScreenshotUrl,
   type StoryPlan,
   type StoryPlanState,
 } from '../api.ts';
@@ -388,6 +393,7 @@ export function Session() {
 
   const status = session.status;
   const stories = build.stories;
+  const testStory = stories.find((story) => TEST_STORY.test(story.storyId));
   const done = stories.filter((story) => story.status === 'done').length;
   const complete = stories.length > 0 && done === stories.length;
   const retryIsDelivery = isDeliveryStage(build.failureStage) || (build.failureStage === null && complete);
@@ -637,6 +643,13 @@ export function Session() {
                 plan={session.maxParallelStories > 1 ? build.storyPlan : null}
               />
             </Panel>
+          )}
+          {status !== 'pending' && testStory !== undefined && (
+            <TestReportPanel
+              sessionId={session.id}
+              // Re-read whenever the test story or the session moves on: a new attempt writes a new report.
+              version={`${status}:${testStory.status}:${testStory.updatedAt}`}
+            />
           )}
         </div>
 
@@ -1452,6 +1465,115 @@ function ReviseForm({
         </button>
       </div>
     </form>
+  );
+}
+
+/** chief-web's test story (docs/testing.md); the server's `isTestStory`. */
+const TEST_STORY = /^TEST-\d+$/i;
+
+const TEST_OUTCOME: Record<TestOutcome, { label: string; tone: Tone }> = {
+  passed: { label: 'passed', tone: 'done' },
+  failed: { label: 'failed', tone: 'danger' },
+  not_possible: { label: 'could not be tested', tone: 'wait' },
+};
+
+const CHECK_TONE: Record<TestReport['checks'][number]['result'], Tone> = {
+  passed: 'done',
+  failed: 'danger',
+  skipped: 'neutral',
+};
+
+/** What the test story found in the running app, with its screenshots. */
+function TestReportPanel({ sessionId, version }: { readonly sessionId: string; readonly version: string }) {
+  const [stored, setStored] = useState<StoredTestReport | null | undefined>(undefined);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    fetchTestReport(sessionId, controller.signal)
+      .then((loaded) => {
+        setStored(loaded);
+        setError(null);
+      })
+      .catch((cause: unknown) => {
+        if (controller.signal.aborted) return;
+        if (redirectIfUnauthorised(cause)) return;
+        setError(describeError(cause));
+      });
+    return () => controller.abort();
+  }, [sessionId, version]);
+
+  const outcome = stored === null || stored === undefined ? null : TEST_OUTCOME[stored.outcome];
+  return (
+    <Panel
+      title="Test in the running app"
+      icon="check-circle"
+      meta={outcome === null ? undefined : <Badge tone={outcome.tone}>{outcome.label}</Badge>}
+    >
+      {error !== null && <Notice kind="error">Could not load the test report: {error}</Notice>}
+      {error === null && stored === undefined && <Skeleton lines={3} />}
+      {error === null && stored === null && (
+        <p className="muted">
+          No report yet. The test story runs after every other story is done: it starts the app, tries the change in a
+          browser, fixes what it finds broken and reports here with screenshots.
+        </p>
+      )}
+      {stored !== null && stored !== undefined && <TestReportBody sessionId={sessionId} stored={stored} />}
+    </Panel>
+  );
+}
+
+function TestReportBody({ sessionId, stored }: { readonly sessionId: string; readonly stored: StoredTestReport }) {
+  const { report } = stored;
+  return (
+    <div className="stack">
+      <p>{report.summary}</p>
+      <Facts
+        items={[
+          { label: 'Story', value: `${stored.storyId}, attempt ${String(stored.attempt)}`, mono: true },
+          { label: 'Reported', value: localTime(stored.reportedAt) },
+          ...(report.environment === null ? [] : [{ label: 'Started with', value: report.environment }]),
+        ]}
+      />
+      {report.checks.length > 0 && (
+        <ul className="test-report__checks">
+          {report.checks.map((check, index) => (
+            <li className="test-report__check" key={`${String(index)}-${check.name}`}>
+              <span className="test-report__check-head">
+                <Badge tone={CHECK_TONE[check.result]}>{check.result}</Badge>
+                <strong>{check.name}</strong>
+              </span>
+              {check.details !== null && <span className="test-report__details">{check.details}</span>}
+            </li>
+          ))}
+        </ul>
+      )}
+      {report.fixes.length > 0 && (
+        <div className="stack">
+          <strong>Fixed while testing</strong>
+          <ul>
+            {report.fixes.map((fix, index) => (
+              <li key={`${String(index)}-${fix}`}>{fix}</li>
+            ))}
+          </ul>
+        </div>
+      )}
+      {report.screenshots.length > 0 && (
+        <div className="test-report__shots">
+          {report.screenshots.map((shot) => {
+            const url = testScreenshotUrl(sessionId, shot.file);
+            return (
+              <figure className="test-report__shot" key={shot.file}>
+                <a href={url} target="_blank" rel="noreferrer">
+                  <img src={url} alt={shot.caption ?? shot.file} loading="lazy" />
+                </a>
+                <figcaption>{shot.caption ?? shot.file}</figcaption>
+              </figure>
+            );
+          })}
+        </div>
+      )}
+    </div>
   );
 }
 

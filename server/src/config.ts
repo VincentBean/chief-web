@@ -59,6 +59,17 @@ export interface Config {
    * container instead of exhausting the host. 0 disables the cap.
    */
   readonly containerMemoryLimitMb: number;
+  /**
+   * Image of the Docker-in-Docker sidecar a test story gets as its Docker
+   * daemon (docs/testing.md). Pulled on first use.
+   */
+  readonly testEnvImage: string;
+  /**
+   * Container runtime for that sidecar, e.g. `sysbox-runc`. Empty runs it
+   * privileged on the default runtime, which is what Docker-in-Docker needs
+   * without one.
+   */
+  readonly testEnvRuntime: string;
   /** Grace period a session container gets to exit before it is killed. */
   readonly sessionStopTimeoutSeconds: number;
   /** Cap on each git command of a session's clone/branch setup (US-010). */
@@ -279,6 +290,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     dockerBin: str('DOCKER_BIN', 'docker'),
     runnerImage: str('RUNNER_IMAGE', 'chief-web-runner:latest'),
     containerMemoryLimitMb,
+    testEnvImage: str('TEST_ENV_IMAGE', 'docker:dind'),
+    testEnvRuntime: str('TEST_ENV_RUNTIME', ''),
     sessionStopTimeoutSeconds: int('SESSION_STOP_TIMEOUT_SECONDS', 10),
     sessionSetupTimeoutMs: int('SESSION_SETUP_TIMEOUT_MS', 600_000),
     buildIterationTimeoutMs: int('BUILD_ITERATION_TIMEOUT_MS', 1_800_000),

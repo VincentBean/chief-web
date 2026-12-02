@@ -1,4 +1,5 @@
 import type { DependencyPlan, Story, StoryStatus } from '../db/index.js';
+import { isTestStory } from '../prd/index.js';
 
 /**
  * The decisions the Ralph loop makes, as pure functions (US-013).
@@ -20,14 +21,26 @@ export const MIN_ITERATIONS = 10;
 export const ITERATION_BUFFER = 0.5;
 
 /**
+ * Whether every story that is not a test story is `done` (docs/testing.md).
+ * A test story tests what the others built, so it never starts before they
+ * are finished, whatever priority it was given.
+ */
+export function onlyTestStoriesLeft(stories: readonly Story[]): boolean {
+  return stories.every((story) => story.status === 'done' || isTestStory(story.storyId));
+}
+
+/**
  * The next story to run: the lowest priority number that is not `done`, with
  * the story id breaking ties so the order never depends on row insertion.
- * `null` means the PRD is finished.
+ * A test story waits until it is the only kind left. `null` means the PRD is
+ * finished.
  */
 export function selectNextStory(stories: readonly Story[]): Story | null {
+  const testsMayRun = onlyTestStoriesLeft(stories);
   let next: Story | null = null;
   for (const story of stories) {
     if (story.status === 'done') continue;
+    if (!testsMayRun && isTestStory(story.storyId)) continue;
     if (next === null || story.priority < next.priority || (story.priority === next.priority && story.storyId < next.storyId)) {
       next = story;
     }
@@ -49,7 +62,9 @@ export function selectNextStory(stories: readonly Story[]): Story | null {
  * A story qualifies when it is not `done`, in none of those lists, and every
  * story it depends on is `done`. A dependency on a story that is no longer in
  * the PRD counts as satisfied: there is nothing left to wait for. A story
- * missing from `plan` has no dependencies.
+ * missing from `plan` has no dependencies. A test story (docs/testing.md)
+ * also waits until every other story is `done`, and no other story ever
+ * waits for one.
  *
  * Qualifying stories come lowest priority number first, story id breaking
  * ties, and no more than `limit - active.length` of them. A limit lowered below
@@ -68,12 +83,17 @@ export function selectRunnableStories(
   if (free <= 0) return [];
   const statusOf = new Map(stories.map((story) => [story.storyId, story.status]));
   const excluded = new Set([...active, ...waiting, ...blocked]);
+  const testsMayRun = onlyTestStoriesLeft(stories);
   return stories
     .filter(
       (story) =>
         story.status !== 'done' &&
         !excluded.has(story.storyId) &&
+        (testsMayRun || !isTestStory(story.storyId)) &&
         (plan.get(story.storyId) ?? []).every((dependency) => {
+          // Nothing waits for a test story: it waits for everything else, so
+          // a story the analysis made depend on one would never start.
+          if (!isTestStory(story.storyId) && isTestStory(dependency)) return true;
           const status = statusOf.get(dependency);
           return status === undefined || status === 'done';
         }),

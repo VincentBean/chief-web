@@ -13,8 +13,9 @@ import {
   openDatabase,
   updatePrRun,
 } from './db/index.js';
+import { DockerApi } from './docker/index.js';
 import { logger } from './lib/logger.js';
-import { createSessionOrchestrator } from './orchestrator/index.js';
+import { createSessionOrchestrator, TestEnvironments } from './orchestrator/index.js';
 import { createTerminalManager, createTerminalSocketRoute } from './terminal/index.js';
 import { WebSocketGateway } from './ws/gateway.js';
 
@@ -61,6 +62,9 @@ async function main(): Promise<void> {
     // of one can still be doing anything useful after a restart. There is
     // nothing to plan: they all go.
     await orchestrator.reconcilePrRuns();
+    // A test environment lives for one iteration, and no iteration survives a
+    // restart (docs/testing.md): every one still there is left over.
+    await new TestEnvironments(config, new DockerApi(config.dockerSocket)).reconcile();
     failRunsLeftBehind(db);
     clearConflictFixesLeftBehind(db);
   } catch (error) {

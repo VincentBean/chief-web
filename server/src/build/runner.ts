@@ -88,6 +88,8 @@ export interface AgentInvocation {
   readonly onRawOutput?: (text: string) => void;
   /** `--resume` for this run: the Claude session to carry on. Absent passes no flag. */
   readonly resumeId?: string | null;
+  /** `KEY=value` entries for the agent's process: a test story's `DOCKER_HOST` (docs/testing.md). */
+  readonly env?: readonly string[] | null;
   /**
    * The story worktree to run in (async stories US-006). Given one, the agent
    * runs there and records its pid under the story and attempt instead of the
@@ -222,6 +224,7 @@ export class ContainerAgentRunner implements AgentRunner {
       invocation.mcpConfigFile,
       invocation.story,
       invocation.resumeId,
+      invocation.env,
     );
     const tag =
       invocation.story == null

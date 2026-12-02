@@ -170,6 +170,7 @@ export function voicePlanningPrompt(mode: PrdPlanningMode, input: VoicePlanningP
     repositoryName: input.repositoryName,
     context: firstWords === null ? undefined : `The operator opened the conversation by voice: "${firstWords}"`,
     feedback: input.feedback,
+    testStory: input.testStory,
   });
   const hasFeedback = (input.feedback ?? '').trim() !== '';
   return body + voiceModeOverrides(mode, `${containerPrdDir(input.sessionName)}/prd.md`, firstWords, hasFeedback);

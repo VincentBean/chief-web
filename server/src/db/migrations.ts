@@ -1564,6 +1564,28 @@ export const MIGRATIONS: readonly Migration[] = [
       UPDATE plane_issues SET review_comment_posted = review_synced;
     `,
   },
+  {
+    id: '0039_test_reports',
+    sql: `
+      -- What the last test of a session's app found (docs/testing.md): one
+      -- row per session, replaced by each test attempt that wrote a report.
+      -- The report is the normalised JSON the test agent left behind; the
+      -- screenshots it names stay in the session's workspace.
+      CREATE TABLE test_reports (
+        session_id  TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+        story_id    TEXT NOT NULL,
+        outcome     TEXT NOT NULL,
+        report      TEXT NOT NULL,
+        attempt     INTEGER NOT NULL,
+        reported_at TEXT NOT NULL
+      );
+      -- Which report was posted on the Plane story (its reported_at), and the
+      -- screenshots already uploaded for it, so a comment that failed is
+      -- retried without uploading them twice.
+      ALTER TABLE plane_issues ADD COLUMN test_report_posted_for TEXT;
+      ALTER TABLE plane_issues ADD COLUMN test_report_assets TEXT;
+    `,
+  },
 ];
 
 /**

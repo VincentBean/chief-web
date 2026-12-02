@@ -1529,4 +1529,63 @@
     border-top: 1px solid var(--color-line-subtle);
     padding-top: 0.625rem;
   }
+
+  /* The test story's report (docs/testing.md). */
+  .test-report__checks {
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+    list-style: none;
+    margin: 0;
+    padding: 0;
+  }
+
+  .test-report__check {
+    display: flex;
+    flex-direction: column;
+    gap: 0.125rem;
+  }
+
+  .test-report__check-head {
+    align-items: baseline;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+  }
+
+  .test-report__details {
+    color: var(--color-fg-muted);
+    overflow-wrap: anywhere;
+    white-space: pre-wrap;
+  }
+
+  .test-report__shots {
+    display: grid;
+    gap: 0.75rem;
+    grid-template-columns: repeat(auto-fill, minmax(14rem, 1fr));
+  }
+
+  .test-report__shot {
+    display: flex;
+    flex-direction: column;
+    gap: 0.25rem;
+    margin: 0;
+  }
+
+  .test-report__shot img {
+    aspect-ratio: 16 / 10;
+    background: var(--color-line-subtle);
+    border: 1px solid var(--color-line-subtle);
+    border-radius: var(--radius-sm);
+    object-fit: cover;
+    object-position: top;
+    width: 100%;
+  }
+
+  .test-report__shot figcaption {
+    color: var(--color-fg-muted);
+    font-size: var(--text-xs);
+    line-height: var(--text-xs--line-height);
+    overflow-wrap: anywhere;
+  }
 }

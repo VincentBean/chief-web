@@ -3,6 +3,7 @@ import { type RequestHandler, Router } from 'express';
 import type { LoginRateLimiter } from '../auth/index.js';
 import type { Database } from '../db/index.js';
 import { respondWithFailure } from '../routes/sessions.js';
+import { getTestInRunningApp } from '../settings/index.js';
 import { backToPlanningAgentSession } from './back-to-planning.js';
 import { matchRemote } from './match.js';
 import { requireAgentToken } from './middleware.js';
@@ -61,7 +62,11 @@ export function createAgentRouter(
         return;
       case 'one': {
         const { id, name, githubSlug, defaultBaseBranch, openPullRequestDefault } = match.repository;
-        res.json({ repository: { id, name, githubSlug, defaultBaseBranch, openPullRequestDefault } });
+        res.json({
+          repository: { id, name, githubSlug, defaultBaseBranch, openPullRequestDefault },
+          // Whether the PRD should end with a TEST-001 story (docs/testing.md).
+          testStory: getTestInRunningApp(db),
+        });
         return;
       }
     }

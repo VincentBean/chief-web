@@ -8,7 +8,9 @@ import {
   FEEDBACK_CONTEXT,
   MAX_CONTEXT_LENGTH,
   planningPrompt,
+  testStoryRules,
 } from './prompts.js';
+import { draftPlanningPrompt } from './draft-prompts.js';
 
 const INPUT = {
   sessionName: 'fix-billing',
@@ -118,5 +120,24 @@ describe('voice feedback planning prompt', () => {
 
     assert.match(prompt, /asking what they want to build\.$/);
     assert.equal(prompt.includes(FEEDBACK_BLOCK_HEADING), false);
+  });
+});
+
+describe('the test story rules (docs/testing.md)', () => {
+  it('tells every planner about TEST-001 only when the setting is on', () => {
+    for (const mode of ['create', 'edit'] as const) {
+      const on = planningPrompt(mode, { ...INPUT, testStory: true });
+      assert.equal(occurrences(on, '## chief-web: end with a test story'), 1, mode);
+      assert.match(on, /### TEST-001: Test the change in the running app/);
+      assert.match(on, /Every scenario has a screenshot, and the test report is written/);
+      assert.match(on, /Leave it out when there is nothing to run/);
+
+      const off = planningPrompt(mode, { ...INPUT, testStory: false });
+      assert.doesNotMatch(off, /end with a test story/);
+      assert.doesNotMatch(planningPrompt(mode, INPUT), /end with a test story/);
+    }
+    assert.match(draftPlanningPrompt({ ...INPUT, testStory: true }), /end with a test story/);
+    assert.match(voicePlanningPrompt('create', { ...INPUT, testStory: true }), /end with a test story/);
+    assert.equal(testStoryRules().includes('TEST-001'), true);
   });
 });

@@ -7,6 +7,7 @@ import {
   createPlaneClient,
   downloadFile,
   MAX_DOWNLOAD_BYTES,
+  MAX_UPLOAD_BYTES,
   PlaneApiError,
   PlaneClient,
   workItemWebUrl,
@@ -193,6 +194,52 @@ describe('PlaneClient (Plane B2)', () => {
       'https://s3.example.com/att-1?sig=y',
     );
     assert.ok(calls.every((call) => call.redirect === 'manual'), 'the redirect is read, not followed');
+  });
+
+  it('attaches a file in three calls, never sending the key to the storage (docs/testing.md)', async () => {
+    const attachments = `${ROOT}projects/p-1/work-items/wi-1/attachments/`;
+    reply('POST', attachments, {
+      status: 200,
+      body: {
+        asset_id: 'asset-9',
+        upload_data: { url: 'https://storage.example.com/uploads', fields: { key: 'k/1.png', policy: 'p' } },
+      },
+    });
+    reply('POST', 'https://storage.example.com/uploads', { status: 204 });
+    reply('PATCH', `${attachments}asset-9/`, { status: 200, body: {} });
+
+    const assetId = await client.uploadAttachment('p-1', 'wi-1', {
+      name: 'export.png',
+      contentType: 'image/png',
+      data: Buffer.from([137, 80, 78, 71]),
+    });
+
+    assert.equal(assetId, 'asset-9');
+    assert.deepEqual(
+      calls.map((call) => `${call.method} ${call.url}`),
+      [`POST ${attachments}`, 'POST https://storage.example.com/uploads', `PATCH ${attachments}asset-9/`],
+    );
+    assert.deepEqual(JSON.parse(calls[0]?.body ?? '{}'), { name: 'export.png', type: 'image/png', size: 4 });
+    assert.equal(calls[0]?.headers['x-api-key'], KEY);
+    assert.equal(calls[1]?.headers['x-api-key'], undefined, 'the key never goes to the storage');
+    assert.deepEqual(JSON.parse(calls[2]?.body ?? '{}'), { is_uploaded: true });
+  });
+
+  it('refuses an attachment over Plane’s limit, and a storage that says no', async () => {
+    await assert.rejects(
+      client.uploadAttachment('p-1', 'wi-1', { name: 'big.png', contentType: 'image/png', data: Buffer.alloc(MAX_UPLOAD_BYTES + 1) }),
+      /larger than 5 MB/,
+    );
+    assert.equal(calls.length, 0);
+
+    const attachments = `${ROOT}projects/p-1/work-items/wi-1/attachments/`;
+    reply('POST', attachments, { body: { asset_id: 'a', upload_data: { url: 'https://storage.example.com/u', fields: {} } } });
+    reply('POST', 'https://storage.example.com/u', { status: 403, raw: 'AccessDenied' });
+    await assert.rejects(
+      client.uploadAttachment('p-1', 'wi-1', { name: 'a.png', contentType: 'image/png', data: Buffer.from([1]) }),
+      /storage refused a\.png with HTTP 403: AccessDenied/,
+    );
+    assert.equal(calls.filter((call) => call.method === 'PATCH').length, 0, 'never marked uploaded');
   });
 
   it('downloads without the key, and refuses a file over the cap', async () => {

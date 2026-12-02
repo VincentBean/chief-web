@@ -37,7 +37,7 @@ import {
 import { createDescriptionService } from './description/index.js';
 import { DockerApi } from './docker/index.js';
 import { UsageLimitHold } from './limits/index.js';
-import { createSessionOrchestrator, HostPaths } from './orchestrator/index.js';
+import { createSessionOrchestrator, HostPaths, TestEnvironments } from './orchestrator/index.js';
 import {
   createPlanningDraftService,
   createPlanningService,
@@ -80,6 +80,8 @@ import { createRetryRouter } from './routes/retry.js';
 import { createSentryRouter } from './routes/sentry.js';
 import { createPlaneRouter } from './routes/plane.js';
 import { createPlaneSync, type PlaneSyncService } from './plane/sync.js';
+import { createTestReportsRouter } from './routes/test-reports.js';
+import { TestRunService } from './testrun/index.js';
 import { createSessionsRouter } from './routes/sessions.js';
 import { createSettingsRouter } from './routes/settings.js';
 import { createVoice, VoiceEventBus, type VoiceServiceDeps } from './voice/index.js';
@@ -419,6 +421,11 @@ export function createApp(
   // narrow executor a test may inject — an install without one simply cannot
   // be asked a question.
   const decisions = new DecisionWatcher({ db, docker, events });
+  // A test story's Docker daemon, browser and report (docs/testing.md). The
+  // sidecar is started on the real Docker client for the same reason as the
+  // decisions above: it is a container of its own, not an exec.
+  const testEnvironments = new TestEnvironments(config, docker);
+  const testRuns = new TestRunService(config, db, docker, testEnvironments);
   const builds =
     deps.builds ??
     createBuildService(
@@ -431,6 +438,7 @@ export function createApp(
       hold,
       events,
       decisions,
+      testRuns,
     );
   // Recurring tasks (US-004): the scheduler's other due-query. It fires each
   // task into an ordinary session, which means it needs the session service —
@@ -511,6 +519,7 @@ export function createApp(
       planning,
       scheduler,
       drafts,
+      testEnvironments,
     },
     events,
   );
@@ -592,6 +601,7 @@ export function createApp(
   api.use(createSentryRouter(db, sentryFixer));
   api.use(createPlaneRouter(db, planeSync));
   api.use(createSessionsRouter(sessions));
+  api.use(createTestReportsRouter(config, db));
   api.use(createPlanningRouter(planning, db, drafts));
   api.use(createDeliveryRouter(delivery));
   api.use(createBuildRouter(builds));
@@ -624,6 +634,9 @@ export function createApp(
   });
   // A session container that stops takes its browser down first (US-012).
   sessionOrchestrator.onStopping((sessionId) => browsers.stop(sessionId));
+  // And its test environment, which shares the container's network namespace
+  // and cannot outlive it (docs/testing.md).
+  sessionOrchestrator.onStopping((sessionId) => testEnvironments.stop(sessionId));
   const voice = createVoice(config, db, {
     chief: {
       db,

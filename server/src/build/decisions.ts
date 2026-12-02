@@ -146,7 +146,13 @@ export class DecisionWatcher {
    * the story, and the one thing it cannot do is ask — which beats not
    * starting at all over a file in `/tmp`.
    */
-  async prepare(sessionId: string, containerId: string, storyId?: string): Promise<string | null> {
+  async prepare(
+    sessionId: string,
+    containerId: string,
+    storyId?: string,
+    /** Servers added for this iteration only: a test story's browser (docs/testing.md). */
+    extraServers?: Readonly<Record<string, unknown>>,
+  ): Promise<string | null> {
     // A story of a parallel run gets a config and an ask directory of its own
     // (async stories US-010), so two agents' questions can never be mixed up.
     const file = storyId === undefined ? BUILD_MCP_CONFIG_FILE : storyMcpConfigFile(storyId);
@@ -154,7 +160,12 @@ export class DecisionWatcher {
     try {
       const written = await this.deps.docker.runExec(
         containerId,
-        buildMcpConfigWriteSpec({ askTimeoutMs: this.timeoutMs, askDir, file }),
+        buildMcpConfigWriteSpec({
+          askTimeoutMs: this.timeoutMs,
+          askDir,
+          file,
+          ...(extraServers === undefined ? {} : { extraServers }),
+        }),
         MCP_WRITE_TIMEOUT_MS,
       );
       if (written.exitCode === 0) return file;

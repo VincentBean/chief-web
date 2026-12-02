@@ -94,6 +94,13 @@ export interface PlaneMember {
   readonly displayName: string;
 }
 
+/** A file to attach to a work item. */
+export interface PlaneUpload {
+  readonly name: string;
+  readonly contentType: string;
+  readonly data: Buffer;
+}
+
 /** A downloaded file. */
 export interface PlaneDownload {
   readonly data: Buffer;
@@ -106,6 +113,13 @@ export const REQUEST_TIMEOUT_MS = 15_000;
 export const DOWNLOAD_TIMEOUT_MS = 60_000;
 /** Files above this are skipped, as the leo script does. */
 export const MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024;
+/**
+ * The largest file attached: Plane's own default `FILE_SIZE_LIMIT`. A larger
+ * one is refused by its storage after the create call already succeeded.
+ */
+export const MAX_UPLOAD_BYTES = 5 * 1024 * 1024;
+/** How long the upload of one file to Plane's storage may take. */
+export const UPLOAD_TIMEOUT_MS = 60_000;
 /** Items per page; Plane's own maximum. */
 export const ITEMS_PER_PAGE = 100;
 /** A hard stop against a cursor that keeps claiming there is a next page. */
@@ -238,6 +252,72 @@ export class PlaneClient {
   }
 
   /**
+   * Attaches a file to a work item and returns its asset id, which a comment
+   * can also show inline (`<image-component src="…">`). Three calls, as
+   * Plane's API takes a file: the attachment is created with its name, type
+   * and size, which answers with a presigned upload; the bytes go straight to
+   * Plane's storage *without* the key; and the attachment is marked uploaded,
+   * which is what makes it appear on the work item.
+   */
+  async uploadAttachment(projectId: string, itemId: string, file: PlaneUpload): Promise<string> {
+    if (file.data.byteLength === 0) throw new PlaneApiError('plane_error', `${file.name} is empty.`);
+    if (file.data.byteLength > MAX_UPLOAD_BYTES) {
+      throw new PlaneApiError('plane_error', `${file.name} is larger than 5 MB, Plane's upload limit.`);
+    }
+    const created = asRecord(
+      await this.json(
+        'POST',
+        `${itemPath(projectId, itemId)}attachments/`,
+        JSON.stringify({ name: file.name, type: file.contentType, size: file.data.byteLength }),
+      ),
+    );
+    const assetId = readString(created, 'asset_id') ?? readString(asRecord(created?.['attachment']), 'id');
+    const upload = asRecord(created?.['upload_data']);
+    const target = readString(upload, 'url');
+    const fields = asRecord(upload?.['fields']) ?? {};
+    if (assetId === null || target === null) {
+      throw new PlaneApiError('plane_error', 'Plane did not answer the attachment with somewhere to upload it.');
+    }
+    const url = new URL(target, this.baseUrl).toString();
+    if (!isHttpUrl(url)) throw new PlaneApiError('plane_error', 'Plane gave an upload URL that is not http(s).');
+
+    const form = new FormData();
+    for (const [key, value] of Object.entries(fields)) {
+      if (typeof value === 'string') form.append(key, value);
+    }
+    form.append('file', new Blob([new Uint8Array(file.data)], { type: file.contentType }), file.name);
+    let stored: Response;
+    try {
+      // No key: this is Plane's storage, not its API.
+      stored = await fetch(url, {
+        method: 'POST',
+        body: form,
+        headers: { 'user-agent': 'chief-web' },
+        signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
+      });
+    } catch (cause) {
+      throw new PlaneApiError(
+        'plane_unreachable',
+        `Could not upload ${file.name} to Plane's storage: ${cause instanceof Error ? cause.message : String(cause)}`,
+      );
+    }
+    if (!stored.ok) {
+      const detail = (await stored.text().catch(() => '')).replace(/\s+/g, ' ').slice(0, 200);
+      throw new PlaneApiError(
+        'plane_error',
+        `Plane's storage refused ${file.name} with HTTP ${String(stored.status)}${detail === '' ? '' : `: ${detail}`}`,
+        stored.status,
+      );
+    }
+    await this.request(
+      'PATCH',
+      `${itemPath(projectId, itemId)}attachments/${encode(assetId)}/`,
+      JSON.stringify({ is_uploaded: true }),
+    );
+    return assetId;
+  }
+
+  /**
    * The signed download URL of an uploaded file, or null when Plane holds
    * none. An image in a description refers to its asset by id; an attachment
    * may only be reachable through the redirect of its own endpoint, which is
@@ -284,8 +364,8 @@ export class PlaneClient {
     return results;
   }
 
-  private async json(method: string, path: string): Promise<unknown> {
-    const response = await this.request(method, path);
+  private async json(method: string, path: string, body?: string): Promise<unknown> {
+    const response = await this.request(method, path, body);
     try {
       return await response.json();
     } catch {

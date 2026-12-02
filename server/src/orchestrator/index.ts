@@ -32,6 +32,15 @@ export {
   type SessionStartOptions,
 } from './service.js';
 export {
+  TEST_ENV_DOCKER_HOST,
+  TEST_ENV_LABEL,
+  type TestEnvDocker,
+  TestEnvironments,
+  type TestEnvStart,
+  testEnvContainerName,
+  testEnvVolumeName,
+} from './test-env.js';
+export {
   ensureSessionWorkspace,
   giveToRunner,
   removeSessionKey,

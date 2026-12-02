@@ -22,11 +22,16 @@ ARG CLAUDE_CODE_VERSION=latest
 #   and the operator (voice feedback US-005); ~750 MB, see docs/development.md.
 # font-dejavu/font-liberation: Latin text for it; Liberation is metric-compatible
 #   with Arial, Helvetica and Times, the fonts pages name most.
+# docker-cli/docker-cli-compose: the client only. A test story talks to a
+#   Docker-in-Docker sidecar of its own through DOCKER_HOST (docs/testing.md);
+#   no session container ever gets a daemon or the host's socket.
 RUN apk add --no-cache \
         bash \
         ca-certificates \
         chromium \
         curl \
+        docker-cli \
+        docker-cli-compose \
         font-dejavu \
         font-liberation \
         git \

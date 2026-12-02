@@ -16,13 +16,17 @@ import {
   listPlaneIssues,
   openDatabase,
   type Repository,
+  saveTestReport,
   setSetting,
+  syncStories,
   updateSession,
+  updateStory,
 } from '../db/index.js';
 import { sessionRepoDir } from '../orchestrator/index.js';
+import { testRunDirFor } from '../prd/index.js';
 import type { CreateSessionRequest, SessionSetupView } from '../sessions/index.js';
 
-import type { PlaneAttachment, PlaneComment, PlaneLink, PlaneMember, PlaneProject, PlaneWorkItem } from './client.js';
+import type { PlaneAttachment, PlaneComment, PlaneLink, PlaneMember, PlaneProject, PlaneUpload, PlaneWorkItem } from './client.js';
 import { PlaneApiError } from './client.js';
 import { MAX_PICKUP_ATTEMPTS, type PlaneGateway, PlaneSyncService, reviewComment, slug } from './sync.js';
 
@@ -103,6 +107,11 @@ class FakePlane implements PlaneGateway {
   }
   assetUrl(assetId: string): Promise<string | null> {
     return Promise.resolve(`https://s3.example.com/${assetId}?sig=1`);
+  }
+  readonly uploads: { itemId: string; name: string; contentType: string; bytes: number }[] = [];
+  uploadAttachment(_projectId: string, itemId: string, file: PlaneUpload): Promise<string> {
+    this.uploads.push({ itemId, name: file.name, contentType: file.contentType, bytes: file.data.byteLength });
+    return Promise.resolve(`asset-${String(this.uploads.length)}`);
   }
 }
 
@@ -363,6 +372,116 @@ describe('PlaneSyncService (Plane B4)', () => {
 
     sync.pickUpAgain(issue?.id ?? '');
     assert.equal(listPlaneIssues(db).length, 0);
+  });
+
+  describe('the test report (docs/testing.md)', () => {
+    async function pickedUp(): Promise<{ sessionId: string; dir: string }> {
+      plane.items = [workItem(1, 'todo')];
+      await sync.tick();
+      const issue = listPlaneIssues(db)[0];
+      const sessionId = issue?.sessionId ?? '';
+      syncStories(db, sessionId, [
+        { storyId: 'US-001', title: 'Build it', priority: 1, status: 'done' },
+        { storyId: 'TEST-001', title: 'Test it', priority: 2, status: 'in-progress' },
+      ]);
+      const dir = path.join(sessionRepoDir(config, sessionId), testRunDirFor(created[0]?.name ?? ''));
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 'export.png'), Buffer.from([137, 80, 78, 71, 1, 2, 3]));
+      return { sessionId, dir };
+    }
+
+    function report(sessionId: string, attempt: number) {
+      return saveTestReport(db, {
+        sessionId,
+        storyId: 'TEST-001',
+        attempt,
+        report: {
+          outcome: 'passed',
+          summary: 'Exported <b>unpaid</b> invoices.',
+          environment: 'docker compose up -d',
+          checks: [{ name: 'Export', result: 'passed', details: null, screenshots: ['export.png'] }],
+          fixes: ['Quoted names with commas.'],
+          screenshots: [
+            { file: 'export.png', caption: 'The export' },
+            { file: 'gone.png', caption: null },
+          ],
+        },
+      });
+    }
+
+    it('waits for the test story to be done, then attaches the screenshots and posts once', async () => {
+      const { sessionId } = await pickedUp();
+      const hello = plane.comments.length;
+      report(sessionId, 1);
+
+      // An attempt the loop may retry is not news yet.
+      await sync.tick();
+      assert.equal(plane.comments.length, hello);
+      assert.deepEqual(plane.uploads, []);
+
+      updateStory(db, sessionId, 'TEST-001', { status: 'done' });
+      updateSession(db, sessionId, { status: 'pr-open', prUrl: 'https://github.com/acme/demo/pull/9' });
+      await sync.tick();
+      assert.deepEqual(plane.uploads, [{ itemId: 'wi-1', name: 'export.png', contentType: 'image/png', bytes: 7 }]);
+      const posted = plane.comments.slice(hello).map((comment) => comment.html);
+      assert.equal(posted.length, 2);
+      const [testComment, reviewNote] = posted;
+      assert.match(testComment ?? '', /everything passed/);
+      assert.match(testComment ?? '', /Exported &lt;b&gt;unpaid&lt;\/b&gt; invoices\./);
+      assert.match(testComment ?? '', /<image-component src="asset-1"/);
+      assert.match(testComment ?? '', /1 screenshot could not be attached: gone\.png/);
+      assert.match(testComment ?? '', /Quoted names with commas\./);
+      assert.match(testComment ?? '', /chief\.example\/sessions\//);
+      assert.match(reviewNote ?? '', /pull request is open/, 'the findings land before the review note');
+
+      await sync.tick();
+      assert.equal(plane.comments.length, hello + 2);
+      assert.equal(plane.uploads.length, 1);
+    });
+
+    it('retries a comment that failed without attaching the screenshots again', async () => {
+      const { sessionId } = await pickedUp();
+      const hello = plane.comments.length;
+      report(sessionId, 1);
+      updateStory(db, sessionId, 'TEST-001', { status: 'done' });
+
+      const original = plane.addComment.bind(plane);
+      let failOnce = true;
+      plane.addComment = (projectId, itemId, html) => {
+        if (failOnce) {
+          failOnce = false;
+          return Promise.reject(new PlaneApiError('plane_unreachable', 'down'));
+        }
+        return original(projectId, itemId, html);
+      };
+      await sync.tick();
+      assert.equal(plane.comments.length, hello);
+      assert.match(listPlaneIssues(db)[0]?.lastError ?? '', /test report.*down/);
+
+      await sync.tick();
+      assert.equal(plane.comments.length, hello + 1);
+      assert.equal(plane.uploads.length, 1);
+      assert.match(plane.comments.at(-1)?.html ?? '', /<image-component src="asset-1"/);
+    });
+
+    it('posts the last report of a session that failed, and a new report again', async () => {
+      const { sessionId } = await pickedUp();
+      const first = report(sessionId, 1);
+      updateSession(db, sessionId, { status: 'failed', failureStage: 'agent', lastError: 'checks still fail' });
+      await sync.tick();
+      assert.ok(plane.comments.some((comment) => /everything passed/.test(comment.html)));
+      assert.equal(listPlaneIssues(db)[0]?.testReportPostedFor, first.reportedAt);
+
+      // Retried: a new report is a new comment, with its screenshots uploaded afresh.
+      updateSession(db, sessionId, { status: 'building' });
+      updateStory(db, sessionId, 'TEST-001', { status: 'done' });
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      const second = report(sessionId, 2);
+      assert.notEqual(second.reportedAt, first.reportedAt);
+      await sync.tick();
+      assert.equal(plane.comments.filter((comment) => /everything passed/.test(comment.html)).length, 2);
+      assert.equal(plane.uploads.length, 2);
+    });
   });
 
   it('pauses after a rate limit for as long as Plane asked', async () => {

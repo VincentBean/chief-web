@@ -53,3 +53,20 @@ export function agentLogPathFor(sessionName: string): string {
 export function screenshotsDirFor(sessionName: string): string {
   return `${prdDirFor(sessionName)}/screenshots`;
 }
+
+/**
+ * `.chief/prds/<session name>/test`, relative to the repository root.
+ *
+ * Where a test story leaves its `report.json` and screenshots
+ * (docs/testing.md): Playwright MCP's `--output-dir` for that story, always
+ * the clone's copy even when the story runs in a worktree, so the server finds
+ * them in one place. Like everything under `.chief/` it is never committed.
+ */
+export function testRunDirFor(sessionName: string): string {
+  return `${prdDirFor(sessionName)}/test`;
+}
+
+/** `report.json` in {@link testRunDirFor}. */
+export function testReportPathFor(sessionName: string): string {
+  return `${testRunDirFor(sessionName)}/report.json`;
+}

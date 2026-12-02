@@ -113,6 +113,11 @@ export interface SessionLifecycle {
     isDrafting(sessionId: string): boolean;
     cancel(sessionId: string): Promise<unknown>;
   };
+  /**
+   * The test environment (docs/testing.md): deleting a session removes its
+   * Docker-in-Docker sidecar and the volume with the images it pulled.
+   */
+  readonly testEnvironments?: { discard(sessionId: string): Promise<unknown> };
 }
 
 /** A session as the API returns it. */
@@ -891,6 +896,9 @@ export class SessionService {
         `The container of "${session.name}" could not be removed, so nothing was deleted: ${describe(cause)}`,
       );
     }
+
+    // Never throws; a volume left behind is disk space, not a reason to keep the session.
+    await this.lifecycle.testEnvironments?.discard(session.id);
 
     removeSessionWorkspace(this.config, session.id);
     // The build queue has no foreign key to lean on (its ref is polymorphic),

@@ -71,6 +71,7 @@ describe('GET /api/agent/repositories/match', () => {
           defaultBaseBranch: 'trunk',
           openPullRequestDefault: false,
         },
+        testStory: true,
       });
     }
   });

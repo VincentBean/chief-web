@@ -14,7 +14,7 @@ import {
 import { logger } from '../../lib/logger.js';
 import { prdPathFor, readPrdStatus } from '../../prd/index.js';
 import { isCloned, type SessionContainers, sessionPrdFile } from '../../sessions/index.js';
-import { pinnedClaudeAccountId, getVoiceSettings } from '../../settings/index.js';
+import { getTestInRunningApp, pinnedClaudeAccountId, getVoiceSettings } from '../../settings/index.js';
 import { toolCardSummary } from './agent.js';
 import {
   INTERRUPT_GRACE_MS,
@@ -289,6 +289,7 @@ export class SessionAgentRegistry {
       repositoryName: getRepository(this.deps.db, session.repositoryId)?.name ?? session.repositoryId,
       firstWords,
       feedback: session.feedback,
+      testStory: getTestInRunningApp(this.deps.db),
     });
   }
 

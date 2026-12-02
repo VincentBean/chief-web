@@ -196,9 +196,12 @@ export function agentExecSpec(
   mcpConfigFile?: string | null,
   story?: StoryTarget | null,
   resumeId?: string | null,
+  env?: readonly string[] | null,
 ): ExecSpec {
   const command = agentCommand(prompt, model, advisor, effort, mcpConfigFile, resumeId);
   return {
+    // A test story's `DOCKER_HOST` (docs/testing.md); nothing else sets any.
+    ...(env == null || env.length === 0 ? {} : { env: [...env] }),
     cmd:
       story == null
         ? wrapAgentCommand(sessionId, iteration, command)

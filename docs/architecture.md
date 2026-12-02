@@ -48,7 +48,9 @@ Why a container per session, rather than one shared workspace:
   A lost container is replaced over the same clone and the build resumes.
 
 Short-lived containers are started the same way for the repository connection
-test, the Claude auth probe and the Claude login. Details:
+test, the Claude auth probe and the Claude login, and a Docker-in-Docker sidecar
+for the one iteration of a [test story](testing.md), labelled
+`chief-web.test-env=<session-id>`. Details:
 [Session containers](#session-containers), [Runner image](#runner-image).
 
 ## Volumes
@@ -102,8 +104,11 @@ server itself. What follows from that:
   put a reverse proxy with TLS (and, ideally, your own auth) in front of it, or
   reach it over a VPN or an SSH tunnel.
 - **The agent itself runs unprivileged**, in a container that has no access to
-  the socket — only the server does. Nothing chief-web starts gives an agent the
-  host.
+  the socket — only the server does. The one exception is a
+  [test story](testing.md): it gets a Docker daemon of its own, in a sidecar that
+  runs `--privileged` unless `TEST_ENV_RUNTIME` names a runtime such as Sysbox,
+  and an agent that controls a privileged daemon can reach the host. See
+  [Testing in a running app](testing.md#security).
 
 The rest of the threat model — where the token and the keys are stored, what the
 cookie is, what a terminal can reach — is in [Security model](security.md).
@@ -121,6 +126,7 @@ no native modules.
 | `sessions`     | one row per session: status, branches, schedule, container, PR, error |
 | `stories`      | the stories parsed from a session's `prd.md`, with commit SHAs      |
 | `decisions`    | one row per question a build agent asked the operator ([Decisions](decisions.md)) |
+| `test_reports` | the last [test story](testing.md) report per session                |
 | `settings`     | key-value configuration (GitHub PAT, concurrency limit, …)          |
 
 Migrations in `server/src/db/migrations.ts` run automatically on server start.

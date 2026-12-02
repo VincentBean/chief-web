@@ -25,6 +25,7 @@ import {
   getMaxConcurrentSessions,
   getPrConflictIntervalMs,
   getPrSyncIntervalMs,
+  getTestInRunningApp,
   getVoiceSettings,
 } from '../settings/index.js';
 
@@ -342,6 +343,7 @@ describe('settings api', () => {
       prSyncIntervalMinutes: 15,
       prConflictIntervalMinutes: 30,
       conflictFixEnabled: true,
+      testInRunningApp: true,
       sentryToken: { configured: false, last4: null },
       sentryPollIntervalMinutes: 15,
       sentryModel: 'haiku',
@@ -375,6 +377,7 @@ describe('settings api', () => {
       prSyncIntervalMinutes: 15,
       prConflictIntervalMinutes: 30,
       conflictFixEnabled: true,
+      testInRunningApp: true,
       sentryToken: { configured: false, last4: null },
       sentryPollIntervalMinutes: 15,
       sentryModel: 'haiku',
@@ -425,6 +428,7 @@ describe('settings api', () => {
       prSyncIntervalMinutes: 15,
       prConflictIntervalMinutes: 30,
       conflictFixEnabled: true,
+      testInRunningApp: true,
       sentryToken: { configured: false, last4: null },
       sentryPollIntervalMinutes: 15,
       sentryModel: 'haiku',
@@ -459,6 +463,7 @@ describe('settings api', () => {
       prSyncIntervalMinutes: 15,
       prConflictIntervalMinutes: 30,
       conflictFixEnabled: true,
+      testInRunningApp: true,
       sentryToken: { configured: false, last4: null },
       sentryPollIntervalMinutes: 15,
       sentryModel: 'haiku',
@@ -831,6 +836,30 @@ describe('settings api', () => {
       );
     }
     assert.equal(getConflictFixEnabled(db), true);
+  });
+
+  it('turns testing in a running app off and back on (docs/testing.md)', async () => {
+    // On until the operator says otherwise.
+    assert.equal(((await (await get()).json()) as { testInRunningApp: boolean }).testInRunningApp, true);
+    assert.equal(getTestInRunningApp(db), true);
+
+    assert.equal((await put({ testInRunningApp: false })).status, 200);
+    assert.equal(((await (await get()).json()) as { testInRunningApp: boolean }).testInRunningApp, false);
+    assert.equal(getTestInRunningApp(db), false);
+
+    // An unrelated save leaves the switch where the operator left it.
+    await put({ maxConcurrentSessions: 2 });
+    assert.equal(getTestInRunningApp(db), false);
+
+    assert.equal((await put({ testInRunningApp: true })).status, 200);
+    assert.equal(getTestInRunningApp(db), true);
+
+    for (const value of ['false', 0, null]) {
+      const response = await put({ testInRunningApp: value });
+      assert.equal(response.status, 400, `expected 400 for ${JSON.stringify(value)}`);
+      assert.equal(((await response.json()) as { error: string }).error, 'invalid_test_in_running_app');
+    }
+    assert.equal(getTestInRunningApp(db), true);
   });
 
   it('validates the stored token and returns the login', async () => {

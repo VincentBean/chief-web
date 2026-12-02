@@ -183,6 +183,10 @@ If setup failed — most often because `chief/<session-name>` already exists on
 kept on the session. Fix the cause and click **Retry setup**; the PRD is
 written into the clone when setup succeeds.
 
+When the skill wrote a [test story](testing.md), it runs last, like in any
+other session: the app is started, the change is tried in a browser, what is
+broken is fixed, and the report is on the session page.
+
 Code review is off for a session sent this way unless the request asked for
 it, and the pull request target follows the repository: `develop` when its
 default base branch is `develop`, otherwise `main`.
@@ -241,9 +245,15 @@ curl -sS -G "$CHIEF_WEB_URL/api/agent/repositories/match" \
     "githubSlug": "acme/shop",
     "defaultBaseBranch": "develop",
     "openPullRequestDefault": true
-  }
+  },
+  "testStory": true
 }
 ```
+
+`testStory` is **Settings → Build loop → Test in a running app**: whether the PRD
+should end with a `TEST-001` story ([Testing in a running app](testing.md)). The
+skill writes one when it is `true` and the app can be run, and never when it is
+`false` or absent (an older chief-web).
 
 | Status | `error` | When |
 | --- | --- | --- |

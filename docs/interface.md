@@ -151,6 +151,11 @@ box, a countdown to the moment it stops waiting, and **Send decision**.
 **Discuss this** opens a read-only Claude on the question in the same
 container, in a terminal under the card; sending the decision closes it.
 
+A session whose PRD has a [test story](testing.md) shows a **Test in the
+running app** panel under the stories once the build has started: the outcome,
+how the app was started, every check, what was fixed, and the screenshots
+(click one for full size). Before the test story has reported, it says so.
+
 A feedback session shows its feedback in a **Feedback** panel at
 the top of the main column, whatever its stage. The agent log runs full width underneath and follows live output
 while the loop runs.
@@ -278,6 +283,11 @@ the `settings` table so it can be changed without a restart:
   retries. The number is also written into the prompt, so the agent knows what
   it is being held to and can decide against starting the whole test suite with
   four minutes left. `BUILD_ITERATION_TIMEOUT_MS` only supplies the default.
+- **Test in a running app** — on by default. Planners end each PRD with a
+  `TEST-001` story when the app can be run, and that story gets a Docker daemon
+  of its own and a headless browser. Off, planners stop writing it and a test
+  story runs without Docker. See [Testing in a running app](testing.md),
+  including what the privileged sidecar means.
 - **Planning model**, **Build model** and **Review model** — which model Claude
   Code runs on, set separately for the interactive planning terminal, for each
   headless story iteration of the build loop, and for the one

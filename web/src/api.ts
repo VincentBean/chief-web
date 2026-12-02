@@ -99,6 +99,11 @@ export interface Settings {
   prConflictIntervalMinutes: number;
   /** Whether the merge conflict fixer may scan and push at all (US-004). */
   conflictFixEnabled: boolean;
+  /**
+   * Whether planners end a PRD with a TEST-001 story, and that story gets a
+   * Docker daemon of its own (docs/testing.md).
+   */
+  testInRunningApp: boolean;
   /** Model the planning terminal runs on; `null` lets Claude Code choose. */
   planningModel: AgentModel | null;
   /** Model each build iteration runs on; `null` lets Claude Code choose. */
@@ -188,6 +193,7 @@ export interface SettingsUpdate {
   prSyncIntervalMinutes?: number;
   prConflictIntervalMinutes?: number;
   conflictFixEnabled?: boolean;
+  testInRunningApp?: boolean;
   /** `null` hands the choice back to Claude Code's own default. */
   planningModel?: AgentModel | null;
   buildModel?: AgentModel | null;
@@ -1190,6 +1196,42 @@ export interface SessionPrd {
 
 export async function fetchPrd(id: string, signal?: AbortSignal): Promise<SessionPrd> {
   return api<SessionPrd>(`/api/sessions/${encodeURIComponent(id)}/prd`, signal ? { signal } : {});
+}
+
+/** The last test of the session's running app (docs/testing.md). */
+export type TestOutcome = 'passed' | 'failed' | 'not_possible';
+
+export interface TestReport {
+  outcome: TestOutcome;
+  summary: string;
+  /** How the agent started the app. */
+  environment: string | null;
+  checks: { name: string; result: 'passed' | 'failed' | 'skipped'; details: string | null; screenshots: string[] }[];
+  /** What the agent fixed and committed while testing. */
+  fixes: string[];
+  screenshots: { file: string; caption: string | null }[];
+}
+
+export interface StoredTestReport {
+  sessionId: string;
+  storyId: string;
+  outcome: TestOutcome;
+  report: TestReport;
+  /** The story attempt that wrote it, 1-based. */
+  attempt: number;
+  reportedAt: string;
+}
+
+export async function fetchTestReport(id: string, signal?: AbortSignal): Promise<StoredTestReport | null> {
+  const body = await api<{ report: StoredTestReport | null }>(
+    `/api/sessions/${encodeURIComponent(id)}/test-report`,
+    signal ? { signal } : {},
+  );
+  return body.report;
+}
+
+export function testScreenshotUrl(id: string, file: string): string {
+  return `/api/sessions/${encodeURIComponent(id)}/test-report/screenshots/${encodeURIComponent(file)}`;
 }
 
 /**

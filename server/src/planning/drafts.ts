@@ -29,6 +29,7 @@ import {
   effortFor,
   getPlanningMaxConcurrentDrafts,
   getPlanningModel,
+  getTestInRunningApp,
   pinnedClaudeAccountId,
   runningClaudeAccountId,
 } from '../settings/index.js';
@@ -531,6 +532,7 @@ export class PlanningDraftService {
       context: origin.context ?? undefined,
       feedback: session.feedback,
       briefPath: origin.briefPath,
+      testStory: getTestInRunningApp(this.db),
     };
   }
 

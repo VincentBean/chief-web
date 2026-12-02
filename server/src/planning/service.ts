@@ -17,7 +17,7 @@ import {
   type SessionContainers,
   sessionPrdFile,
 } from '../sessions/index.js';
-import { effortFor, getPlanningModel } from '../settings/index.js';
+import { effortFor, getPlanningModel, getTestInRunningApp } from '../settings/index.js';
 import { TerminalError } from '../terminal/index.js';
 import type { CreateTerminalInput, TerminalView } from '../terminal/index.js';
 import {
@@ -350,6 +350,7 @@ export class PlanningService {
               repositoryName: repository?.name ?? session.repositoryId,
               context: input.context,
               feedback: session.feedback,
+              testStory: getTestInRunningApp(this.db),
             });
 
     let terminal: TerminalView;

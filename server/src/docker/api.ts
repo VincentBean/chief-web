@@ -76,6 +76,18 @@ export interface ContainerSpec {
    * means no limit.
    */
   readonly memoryBytes?: number;
+  /**
+   * `docker run --privileged`. Only the test environment's Docker-in-Docker
+   * sidecar asks for it (docs/testing.md); no session or helper container does.
+   */
+  readonly privileged?: boolean;
+  /**
+   * `docker run --network`, e.g. `container:<id>` to share another
+   * container's network namespace. Omitted means the daemon's default bridge.
+   */
+  readonly networkMode?: string;
+  /** `docker run --runtime`, e.g. `sysbox-runc`. Omitted means the daemon's default. */
+  readonly runtime?: string;
 }
 
 export interface ListContainersOptions {
@@ -275,6 +287,9 @@ export class DockerApi {
         ...(spec.memoryBytes !== undefined && spec.memoryBytes > 0
           ? { Memory: spec.memoryBytes, MemorySwap: spec.memoryBytes }
           : {}),
+        ...(spec.privileged === true ? { Privileged: true } : {}),
+        ...(spec.networkMode === undefined ? {} : { NetworkMode: spec.networkMode }),
+        ...(spec.runtime === undefined ? {} : { Runtime: spec.runtime }),
       },
     };
     if (spec.cmd !== undefined) body['Cmd'] = [...spec.cmd];
@@ -320,6 +335,54 @@ export class DockerApi {
       throw new DockerApiError(502, `Docker reported no mountpoint for volume "${name}".`);
     }
     return { name: typeof raw.Name === 'string' ? raw.Name : name, mountpoint: raw.Mountpoint };
+  }
+
+  /**
+   * Removes a named volume. A volume that does not exist is not an error;
+   * one still in use is (409), so a caller removes its container first.
+   */
+  async removeVolume(name: string): Promise<void> {
+    try {
+      await this.json('DELETE', `/volumes/${encodeURIComponent(name)}`);
+    } catch (cause) {
+      if (cause instanceof DockerApiError && cause.status === 404) return;
+      throw cause;
+    }
+  }
+
+  /** Whether the daemon has `reference` (`docker:dind`, `image@sha256:…`) locally. */
+  async imageExists(reference: string): Promise<boolean> {
+    try {
+      await this.json('GET', `/images/${encodeURIComponent(reference)}/json`);
+      return true;
+    } catch (cause) {
+      if (cause instanceof DockerApiError && cause.status === 404) return false;
+      throw cause;
+    }
+  }
+
+  /**
+   * `docker pull reference`. The daemon answers with a stream of progress
+   * objects and reports a failed pull as an `error` object inside a 200, so
+   * the whole stream is read and searched for one.
+   */
+  async pullImage(reference: string): Promise<void> {
+    const query = new URLSearchParams({ fromImage: reference });
+    const response = await this.send('POST', `/v${await this.apiVersion()}/images/create?${query.toString()}`);
+    if (response.status < 200 || response.status >= 300) {
+      throw new DockerApiError(response.status, messageOf(response.body));
+    }
+    for (const line of response.body.split('\n')) {
+      if (line.trim() === '') continue;
+      let event: unknown;
+      try {
+        event = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      const error = (event as { error?: unknown } | null)?.error;
+      if (typeof error === 'string' && error !== '') throw new DockerApiError(502, error);
+    }
   }
 
   /** Creates an exec instance; returns its id. It is not started yet. */

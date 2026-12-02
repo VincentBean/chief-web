@@ -92,6 +92,11 @@ A **failed** session shows the stored reason at the top of its page, along with
 the **stage** it failed at, and one **Retry** button. See
 [Failure and recovery](#failure-and-recovery).
 
+A PRD can end with a **test story**, `TEST-001`. It always runs last, after every
+other story is done. It gets at least an hour, a Docker daemon of its own and a
+headless browser, so it can start the app, try the change, fix what is broken
+and report with screenshots. See [Testing in a running app](testing.md).
+
 Everything above is the loop with **Parallel stories** set to `1`. With a
 higher setting — the default is `3` — stories that do not depend on each other
 run side by side, each in a worktree of its own; see

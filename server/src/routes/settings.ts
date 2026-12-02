@@ -193,6 +193,7 @@ function parseUpdate(body: unknown): AppSettingsUpdate | Invalid {
     prSyncIntervalMinutes?: number;
     prConflictIntervalMinutes?: number;
     conflictFixEnabled?: boolean;
+    testInRunningApp?: boolean;
     planningModel?: AgentModel | null;
     buildModel?: AgentModel | null;
     reviewModel?: AgentModel | null;
@@ -378,6 +379,17 @@ function parseUpdate(body: unknown): AppSettingsUpdate | Invalid {
       };
     }
     update.conflictFixEnabled = raw;
+  }
+
+  if ('testInRunningApp' in input && input['testInRunningApp'] !== undefined) {
+    const raw = input['testInRunningApp'];
+    if (typeof raw !== 'boolean') {
+      return {
+        error: 'invalid_test_in_running_app',
+        message: 'The "test in a running app" switch must be true or false.',
+      };
+    }
+    update.testInRunningApp = raw;
   }
 
   const planning = parseModelField(input, 'planningModel', AGENT_MODEL_RULE);

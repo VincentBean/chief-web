@@ -27,6 +27,9 @@
  * it.
  */
 
+import fs from 'node:fs';
+import path from 'node:path';
+
 import type { Config } from '../config.js';
 import {
   createPlaneIssue,
@@ -36,6 +39,7 @@ import {
   getPlaneIssue,
   getRepository,
   getSession,
+  getTestReport,
   listPlaneIssues,
   listSessions,
   type PlaneIssue,
@@ -43,8 +47,8 @@ import {
   updatePlaneIssue,
 } from '../db/index.js';
 import { logger } from '../lib/logger.js';
-import { writeSessionFile } from '../orchestrator/index.js';
-import { prdDirFor } from '../prd/index.js';
+import { sessionRepoDir, writeSessionFile } from '../orchestrator/index.js';
+import { prdDirFor, testRunDirFor } from '../prd/index.js';
 import { closedPullRequestExplanation, failedSessionExplanation } from '../sentry/complete.js';
 import { prTargetBranchFor } from '../sentry/fix.js';
 import { uniqueFixSessionName } from '../sentry/prd.js';
@@ -64,11 +68,21 @@ import { escapeHtml, markdownToCommentHtml, paragraph } from './html.js';
 import {
   createPlaneClient,
   downloadFile,
+  MAX_UPLOAD_BYTES,
   PlaneApiError,
   type PlaneProject,
+  type PlaneUpload,
   type PlaneWorkItem,
   workItemWebUrl,
 } from './client.js';
+import {
+  imageContentType,
+  readUploadedAssets,
+  type TestReportImage,
+  testReportComment,
+  testReportDue,
+  writeUploadedAssets,
+} from './test-report.js';
 
 /** The slice of {@link import('./client.js').PlaneClient} the poller uses. */
 export interface PlaneGateway extends BriefGateway {
@@ -76,6 +90,11 @@ export interface PlaneGateway extends BriefGateway {
   listWorkItems(projectId: string): Promise<PlaneWorkItem[]>;
   setState(projectId: string, itemId: string, stateId: string): Promise<void>;
   addComment(projectId: string, itemId: string, html: string): Promise<void>;
+  /**
+   * Attaches a file and returns its asset id (docs/testing.md). Optional: a
+   * gateway without it posts test reports without their screenshots.
+   */
+  uploadAttachment?(projectId: string, itemId: string, file: PlaneUpload): Promise<string>;
 }
 
 /** Null means "Plane is not set up": no token or no workspace. */
@@ -244,6 +263,8 @@ export class PlaneSyncService {
 
   private async syncIssue(client: PlaneGateway, config: PlanePickupConfig | null, issue: PlaneIssue): Promise<void> {
     const session = issue.sessionId === null ? null : getSession(this.db, issue.sessionId);
+    // First, so the findings land on the story before "the pull request is open".
+    if (session !== null) await this.postTestReport(client, issue, session);
 
     if (session !== null && config !== null) {
       if (session.prUrl !== null) {
@@ -285,6 +306,63 @@ export class PlaneSyncService {
     if (await this.write(issue, 'comment on it', () => client.addComment(issue.projectId, issue.workItemId, paragraph(ending)))) {
       updatePlaneIssue(this.db, issue.id, { endedCommentPosted: true, lastError: null });
       logger.info('told Plane a story’s session ended without a pull request', { ref: issue.ref, ending });
+    }
+  }
+
+  /**
+   * The session's test report (docs/testing.md), once it is settled and not
+   * yet posted: each screenshot is attached to the story first, and recorded
+   * on the row as it is, so a comment that fails is retried without
+   * attaching them twice. A screenshot Plane will not take is named in the
+   * comment rather than holding it up.
+   */
+  private async postTestReport(client: PlaneGateway, issue: PlaneIssue, session: Session): Promise<void> {
+    const stored = getTestReport(this.db, session.id);
+    if (stored === null || stored.reportedAt === issue.testReportPostedFor) return;
+    if (!testReportDue(this.db, session, stored)) return;
+
+    const dir = path.join(sessionRepoDir(this.config, session.id), testRunDirFor(session.name));
+    const assets = readUploadedAssets(issue.testReportAssets, stored.reportedAt);
+    const images: TestReportImage[] = [];
+    for (const shot of stored.report.screenshots) {
+      let assetId = assets.get(shot.file) ?? null;
+      if (assetId === null && client.uploadAttachment !== undefined) {
+        assetId = await this.attach(client, issue, path.join(dir, shot.file), shot.file);
+        if (assetId !== null) {
+          assets.set(shot.file, assetId);
+          updatePlaneIssue(this.db, issue.id, { testReportAssets: writeUploadedAssets(stored.reportedAt, assets) });
+        }
+      }
+      images.push({ file: shot.file, caption: shot.caption, assetId });
+    }
+
+    const link = this.config.publicUrl === '' ? null : `${this.config.publicUrl}/sessions/${session.id}`;
+    const comment = testReportComment(stored, images, link);
+    if (await this.write(issue, 'post the test report', () => client.addComment(issue.projectId, issue.workItemId, comment))) {
+      updatePlaneIssue(this.db, issue.id, { testReportPostedFor: stored.reportedAt, testReportAssets: null, lastError: null });
+      logger.info('posted the test report on a Plane story', {
+        ref: issue.ref,
+        outcome: stored.outcome,
+        screenshots: images.filter((image) => image.assetId !== null).length,
+      });
+    }
+  }
+
+  /** One screenshot attached to the story; null when it could not be. A rate limit pauses the tick. */
+  private async attach(client: PlaneGateway, issue: PlaneIssue, file: string, name: string): Promise<string | null> {
+    let data: Buffer;
+    try {
+      data = fs.readFileSync(file);
+    } catch {
+      return null;
+    }
+    if (data.byteLength === 0 || data.byteLength > MAX_UPLOAD_BYTES) return null;
+    try {
+      return (await client.uploadAttachment?.(issue.projectId, issue.workItemId, { name, contentType: imageContentType(name), data })) ?? null;
+    } catch (cause) {
+      if (cause instanceof PlaneApiError && cause.code === 'plane_rate_limited') throw cause;
+      logger.warn('could not attach a test screenshot to a Plane story', { ref: issue.ref, file: name, error: describe(cause) });
+      return null;
     }
   }
 

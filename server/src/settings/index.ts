@@ -23,6 +23,7 @@ export {
   getBuildModel,
   getCodeReviewDefault,
   getConflictFixEnabled,
+  getTestInRunningApp,
   getDefaultClaudeAccount,
   getDefaultEffort,
   getExplicitDefaultClaudeAccountId,

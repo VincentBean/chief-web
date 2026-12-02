@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
 import type { Story } from '../db/index.js';
-import { selectRunnableStories } from './loop.js';
+import { onlyTestStoriesLeft, selectNextStory, selectRunnableStories } from './loop.js';
 
 function story(storyId: string, priority: number, status: Story['status'] = 'todo'): Story {
   return { id: 0, sessionId: 's', storyId, title: storyId, priority, status, commitSha: null, mergeSha: null, createdAt: '', updatedAt: '' };
@@ -71,5 +71,37 @@ describe('selectRunnableStories', () => {
     const plan = new Map([['US-002', ['US-001']]]);
     const stories = [story('US-001', 1), story('US-002', 2), story('US-003', 3)];
     assert.deepEqual(ids(selectRunnableStories(stories, plan, [], [], 10, ['US-001'])), ['US-003']);
+  });
+});
+
+describe('the test story (docs/testing.md)', () => {
+  it('runs last in sequence, whatever its priority', () => {
+    const stories = [story('TEST-001', 1), story('US-001', 2), story('US-002', 3, 'done')];
+    assert.equal(selectNextStory(stories)?.storyId, 'US-001');
+    assert.equal(onlyTestStoriesLeft(stories), false);
+
+    const rest = [story('TEST-001', 1), story('US-001', 2, 'done'), story('US-002', 3, 'done')];
+    assert.equal(onlyTestStoriesLeft(rest), true);
+    assert.equal(selectNextStory(rest)?.storyId, 'TEST-001');
+    assert.equal(selectNextStory([story('TEST-001', 4, 'done'), story('US-001', 1, 'done')]), null);
+  });
+
+  it('waits in parallel until every other story is merged, also one that is still running', () => {
+    const running = [story('US-001', 1, 'done'), story('US-002', 2, 'in-progress'), story('TEST-001', 3)];
+    assert.deepEqual(selectRunnableStories(running, NO_PLAN, ['US-002'], [], 10), []);
+
+    const merged = [story('US-001', 1, 'done'), story('US-002', 2, 'done'), story('TEST-001', 3)];
+    assert.deepEqual(ids(selectRunnableStories(merged, NO_PLAN, [], [], 10)), ['TEST-001']);
+  });
+
+  it('never holds back a story that the dependency analysis made depend on it', () => {
+    const plan = new Map([['US-002', ['TEST-001', 'US-001']]]);
+    const stories = [story('US-001', 1, 'done'), story('US-002', 2), story('TEST-001', 3)];
+    assert.deepEqual(ids(selectRunnableStories(stories, plan, [], [], 10)), ['US-002']);
+  });
+
+  it('recognises only TEST- ids as test stories', () => {
+    const stories = [story('US-001', 1), story('TESTS-001', 2), story('LATEST-001', 3)];
+    assert.deepEqual(ids(selectRunnableStories(stories, NO_PLAN, [], [], 10)), ['US-001', 'TESTS-001', 'LATEST-001']);
   });
 });
