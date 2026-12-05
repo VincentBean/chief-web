@@ -115,26 +115,33 @@ const BUILD_TOOL = {
 const ASK_TOOL = {
   name: 'ask_operator',
   description:
-    'Ask the operator a question you cannot answer yourself, and wait for their answer. This is for a ' +
-    'decision, not for help: a choice between designs that are both defensible, a product question the ' +
-    'PRD and the code leave open, a change in scope you must not make on your own. Use it when guessing ' +
-    "would risk the story's work, and never for anything you can settle by reading the code, the PRD, " +
-    'progress.md or the git history — read those first. One question per call, and only when you are ' +
-    'genuinely blocked on it: the build stops until it is answered. Say what you have established, offer ' +
-    'the concrete options you see, and recommend one. The answer comes back as the operator wrote it. If ' +
-    'nobody answers it says so, and you then take the most conservative option, write the question down ' +
-    'under `## Open Questions` in the PRD, and carry on.',
+    'Ask the operator a functional question and wait for their answer: how the product should behave ' +
+    'for the people who use it, when the PRD and the code leave that open and the readings lead to ' +
+    'behaviour a user would notice, or when the story contradicts what the app already does. Nothing ' +
+    'else: how to build it, where code or tests go, schema, dependencies, failing tests, tooling, ' +
+    'verification and whether to commit or mark a story done are yours to decide and write down in ' +
+    'progress.md. Never ask for permission, for a review or for help with an error, and never for ' +
+    'anything the code, the PRD, progress.md or the git history answers. One question per call, and ' +
+    'only when you are blocked on it: the build stops until it is answered. Say what you have ' +
+    'established, offer the options you see in terms of what a user sees or does, and recommend one. ' +
+    'The answer comes back as the operator wrote it. If nobody answers it says so, and you then take ' +
+    'the most conservative option, write the question down under `## Open Questions` in the PRD, and ' +
+    'carry on.',
   inputSchema: {
     type: 'object',
     properties: {
       question: {
         type: 'string',
-        description: 'The question, in one or two sentences, answerable without reading the code.',
+        description:
+          'The question, in one or two sentences, in terms of what a user sees or does: answerable without ' +
+          'reading the code, with no class, method, file or test names.',
       },
       options: {
         type: 'array',
         items: { type: 'string' },
-        description: 'The concrete choices you see, each in a few words; omit when it is not a choice between options.',
+        description:
+          'The concrete choices you see, each in a few words and in user-facing terms; omit when it is not a ' +
+          'choice between options.',
       },
       context: {
         type: 'string',

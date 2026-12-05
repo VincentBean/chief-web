@@ -43,6 +43,41 @@ RUN apk add --no-cache \
         ripgrep \
         tini
 
+# The project toolchain: PHP with Composer, PostgreSQL with pgvector, Python.
+# Without it, a story on a PHP repository spent ~5 minutes installing PHP and
+# Postgres into /tmp with `apk --usermode`, and where that failed it stopped to
+# ask the operator whether to commit work it could not test. The build prompt
+# tells the agent what is here (`toolsSection()` in server/src/build/prompts.ts):
+# change the two together.
+#   php: the CLI and the extensions Laravel, Livewire, Filament, PHPStan, Pint
+#     and Rector need, plus imagick, redis and the MySQL drivers. `php` is a
+#     symlink to the versioned binary, and the CLI gets a 2G memory limit:
+#     PHPStan and a large PHPUnit suite die at the default 128M.
+#   composer: the official phar, below, so it never pulls in another PHP.
+#   postgresql + pgvector: a test database the agent starts itself, as uid
+#     1000, under /tmp. Nothing starts it for the agent. The major version is
+#     whichever one this Alpine's pgvector is built for.
+#   python3: for the scripts some repositories' checks shell out to.
+# PHP_VERSION is Alpine's package suffix: 85 is PHP 8.5.
+ARG PHP_VERSION=85
+RUN set -eu; \
+    pkgs="php${PHP_VERSION}"; \
+    for ext in bcmath ctype curl dom exif fileinfo gd gmp iconv intl mbstring mysqli openssl pcntl \
+               pdo pdo_mysql pdo_pgsql pdo_sqlite pgsql phar posix session simplexml sockets sodium \
+               tokenizer xml xmlreader xmlwriter zip pecl-imagick pecl-redis; do \
+        pkgs="$pkgs php${PHP_VERSION}-$ext"; \
+    done; \
+    apk add --no-cache $pkgs postgresql-pgvector python3; \
+    pg="$(apk info -R postgresql-pgvector | grep -oE '^postgresql[0-9]+$' | head -n 1)"; \
+    apk add --no-cache "$pg-client" "$pg-contrib"; \
+    [ -e /usr/bin/php ] || ln -s "php${PHP_VERSION}" /usr/bin/php; \
+    printf 'memory_limit = 2G\n' > "/etc/php${PHP_VERSION}/conf.d/99-chief-web.ini"; \
+    php -v; \
+    initdb --version; \
+    python3 --version
+COPY --from=composer/composer:2-bin /composer /usr/bin/composer
+RUN composer --version
+
 # Cache key for the install below: the registry's metadata for the current
 # release. Docker re-fetches it on every build and only reruns the install when
 # it changed, so a plain `docker compose build` picks up a new release without
@@ -86,8 +121,10 @@ RUN chmod 644 /usr/local/lib/chief-web/cdp-relay.js /usr/local/lib/chief-web/chi
 # them inherit this ownership instead of ending up root-owned.
 #   /home/node/.claude  → the shared `claude-auth` volume (FR-5)
 #   /workspace          → the per-session workspace from the data volume
-RUN mkdir -p /home/node/.claude /home/node/.ssh /workspace \
- && chown -R node:node /home/node /workspace \
+# /run/postgresql is Postgres's default socket directory, so a server the agent
+# starts as `node` can use it without a `-k` of its own.
+RUN mkdir -p /home/node/.claude /home/node/.ssh /workspace /run/postgresql \
+ && chown -R node:node /home/node /workspace /run/postgresql \
  && chmod 700 /home/node/.ssh
 
 ENV HOME=/home/node \
@@ -98,7 +135,9 @@ ENV HOME=/home/node \
     USE_BUILTIN_RIPGREP=0 \
     CHIEF_GIT_AUTHOR_NAME=chief-web \
     CHIEF_GIT_AUTHOR_EMAIL=chief-web@localhost \
-    CHIEF_SSH_KEY_PATH=/keys/id_ed25519
+    CHIEF_SSH_KEY_PATH=/keys/id_ed25519 \
+    # Nobody is there to answer a Composer prompt.
+    COMPOSER_NO_INTERACTION=1
 
 USER node
 WORKDIR /workspace

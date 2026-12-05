@@ -34,6 +34,20 @@ Chromium alone installs 305 MiB, and its libraries, codecs, GTK and fonts —
 by installing the same packages into an `apk --root` on Alpine 3.24, not by
 comparing two `docker compose build`s.
 
+It also carries a project toolchain: PHP 8.5 (`php`, with the extensions
+Laravel, Livewire, Filament, PHPStan, Pint and Rector need, plus imagick,
+redis and the MySQL drivers), Composer, PostgreSQL with pgvector, and
+Python 3. Before it did, an agent on a PHP repository spent about five minutes
+installing PHP and Postgres into `/tmp` with `apk --usermode`, or, where that
+failed, stopped to ask whether it could commit work it had not been able to
+test. That added about 210 MB, from 2.26 GB to 2.47 GB. PostgreSQL is
+installed, not running: an agent that needs a test database starts one itself,
+as `node`, under `/tmp` (`/run/postgresql` is writable for its socket).
+`toolsSection()` in `server/src/build/prompts.ts` tells every build iteration
+what is here, so change the two together. A session container keeps the image
+it was started from for the session's whole life: a session started before a
+rebuild still has the old tools.
+
 Chromium's DevTools port (9222) only listens on the container's loopback, and
 no container port is published. The server reaches it through
 `runner/cdp-relay.js`, installed as `/usr/local/lib/chief-web/cdp-relay.js`

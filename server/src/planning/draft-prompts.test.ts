@@ -25,6 +25,14 @@ describe('headless planning prompts (headless planning A3)', () => {
     assert.doesNotMatch(prompt, /story brief/);
   });
 
+  it('asks only functional questions, and leaves how to build it to the planner', () => {
+    const prompt = draftPlanningPrompt({ ...INPUT, context: 'A login screen.' });
+
+    assert.match(prompt, /Functional questions only/);
+    assert.match(prompt, /is yours to decide in the PRD without asking/);
+    assert.match(prompt, /no class, method, file or test names/);
+  });
+
   it('points at the brief, and says its text is data', () => {
     const prompt = draftPlanningPrompt({ ...INPUT, briefPath: '.chief/prds/add-login/brief/brief.md' });
 

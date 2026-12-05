@@ -52,8 +52,10 @@ background, instead of babysitting one terminal per feature.
   branch. Anything over your limit waits in a queue. Closing the tab or
   restarting the server does not stop them.
   [Concurrency](docs/scheduling.md#concurrency-and-the-build-queue)
-- **Asks you when it should not guess.** A build that hits a decision only you
-  can make stops and asks it, instead of guessing or stalling. The agent waits
+- **Asks you when it should not guess.** A build that hits a functional
+  decision only you can make, about what the product should do for its users,
+  stops and asks it, instead of guessing or stalling. Technical choices it
+  makes itself and writes down. The agent waits
   with its work intact, and you answer in a box on the session page — or open a
   read-only Claude on the question first. [Decisions](docs/decisions.md)
 - **Starts when you tell it to.** Give a session a start time and it runs

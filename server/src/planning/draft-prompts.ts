@@ -241,6 +241,11 @@ Rules for the questions:
 
 - At most ${String(MAX_DRAFT_QUESTIONS)}, and only ones the story and the code really leave open. Never
   ask what you can find out by reading the repository.
+- Functional questions only: what the people who use the product see, can do or are told, and
+  which business rule applies. How to build it (design, schema, dependencies, where code and tests
+  go, how to test it) is yours to decide in the PRD without asking.
+- Write each question and its options in terms of what a user sees or does, so the operator can
+  answer without opening the code: no class, method, file or test names.
 - ${String(MIN_QUESTION_OPTIONS)} to ${String(MAX_QUESTION_OPTIONS)} options each, and the recommendation is one of
   them, written exactly the same.
 - Each question matches an assumption marked in the PRD.

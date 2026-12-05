@@ -41,26 +41,42 @@ run neither a retry nor a minute of its
 
 ## What it asks about
 
-The agent is told to ask only when the decision is genuinely not its to make:
+Functional questions only: how the product should behave for the people who
+use it. The agent is told to ask when
 
-- the PRD and the code leave a product question open, and the two readings lead
-  to different work;
-- two designs are both defensible and the choice is not reversible in a later
-  story;
-- doing the story properly needs something outside its scope — a schema change,
-  a new dependency, touching a module the PRD never mentions;
-- what it found contradicts the story: the behaviour is already there, or cannot
-  work as written.
+- the PRD and the code leave open what a user sees, can do or is told, or which
+  business rule applies, and the readings lead to behaviour a user would notice;
+- the story asks for behaviour that contradicts what the PRD says to keep or
+  what the app already does, or that cannot work for its users as written.
 
-And it is told, at least as firmly, not to ask for anything it can settle
-itself. A question whose answer is in the repository wastes your attention and
-its own turn, so the prompt sends it to the code, the PRD, `progress.md` and
-the git log first — and it may never ask for permission to proceed, for a
-review of work it has already done, or for help with an error.
+Everything else is the agent's to decide, and it is told so in as many words:
+design and structure, where code and tests go, schema, dependencies, an
+acceptance criterion whose technical detail cannot hold as written, tests that
+fail without its change, tooling, and verification. It writes what it chose,
+and why, in its `progress.md` entry, where the [code review](code-review.md)
+reads it. It may never ask for permission, for a review of work it has already
+done, or for help with an error. Its question and options are in terms of what
+a user sees or does, with no class, method, file or test names, so you can
+answer without opening the code.
+
+Two questions used to come up again and again, and got the same answer every
+time. They are now standing rules in every iteration's prompt, whether or not
+it can ask:
+
+- **A check cannot run in the container.** The agent commits, marks the story
+  done, and writes a **NOT VERIFIED** line in `progress.md` naming each check
+  and the command to run it. With PHP, Composer and PostgreSQL in the
+  [runner image](development.md#the-runner-image-and-its-browser), this should
+  only happen in a container started from an older image.
+- **The story is already done** by earlier work. The agent marks it done, makes
+  an empty commit with the story message, and names the commit that did the
+  work.
 
 Whether a model honours that is a matter of prompting, not of enforcement. If
 your sessions ask too much or too little, the text to change is `askSection()`
-in `server/src/build/prompts.ts`.
+in `server/src/build/prompts.ts`, and the tool's own description in
+`runner/chief-mcp.js`. A headless planning draft's questions follow the same
+functional-only rule (`headlessRules()` in `server/src/planning/draft-prompts.ts`).
 
 ## Answering it
 

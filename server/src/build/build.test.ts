@@ -452,6 +452,42 @@ describe('the iteration prompt', () => {
     // one it can actually see.
     assert.match(of(1_800_000), /counts as a failed attempt even if it committed/);
   });
+
+  it("settles the operator's standing answers and names the toolchain, even without ask_operator", () => {
+    // The two questions the operator answered the same way dozens of times. An
+    // iteration that cannot ask needs the answers as much as one that can.
+    const prompt = agentPrompt({ sessionName: 'add-login', story: first, timeoutMs: 1_800_000, prd: null, progress: null });
+
+    assert.match(prompt, /\*\*A check cannot run in this container\.\*\* That is no reason to leave the story in-progress/);
+    assert.match(prompt, /\*\*NOT VERIFIED\*\* line/);
+    assert.match(prompt, /\*\*The story is already done\*\* by earlier work\. Mark it done, record it with an empty commit/);
+    assert.match(prompt, /even where an earlier\n`progress\.md` entry says otherwise/);
+    // runner/Dockerfile's toolchain, so the agent neither installs it nor asks.
+    assert.match(prompt, /### What this container has/);
+    assert.match(prompt, /PHP with Composer/);
+    assert.match(prompt, /PostgreSQL with pgvector/);
+    assert.match(prompt, /If `php` is missing, this container was started from an older image/);
+    assert.ok(!prompt.includes('ask_operator'));
+  });
+
+  it('asks only functional questions, in terms a user would recognise', () => {
+    const prompt = agentPrompt({
+      sessionName: 'add-login',
+      story: first,
+      timeoutMs: 1_800_000,
+      prd: null,
+      progress: null,
+      canAsk: true,
+    });
+
+    assert.match(prompt, /## chief-web: when you need a decision/);
+    assert.match(prompt, /The operator answers \*\*functional\*\* questions only/);
+    assert.match(prompt, /Everything else is yours to decide\. Do not ask about it:/);
+    assert.match(prompt, /where code and tests go/);
+    assert.match(prompt, /whether to commit or mark the story done/);
+    assert.match(prompt, /no class, method, file or test/);
+    assert.match(prompt, /Never ask for permission/);
+  });
 });
 
 /**

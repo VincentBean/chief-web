@@ -211,6 +211,16 @@ If you cannot honestly complete the story, leave its \`**Status:**\` at \`in-pro
 whatever partial work is worth keeping, and write down in \`progress.md\` what is blocking it —
 the next iteration continues from there.
 
+The operator has already decided two cases, the same way every time. Do this, even where an earlier
+\`progress.md\` entry says otherwise:
+
+- **A check cannot run in this container.** That is no reason to leave the story in-progress.
+  Commit, mark it done, and put a **NOT VERIFIED** line in your \`progress.md\` entry naming each
+  check that did not run and the exact command to run it.
+- **The story is already done** by earlier work. Mark it done, record it with an empty commit
+  (\`git commit --allow-empty\`, message as in point 2), and name the commit that did the work in
+  \`progress.md\`.
+
 When \`prd.md\` has a \`## Feedback\` section, read it: it says what was wrong and how to reproduce it,
 and the screenshots it links are in \`${screenshotsPath}/\`. Leave that directory as it is — never
 delete, move or commit it, and never run \`git clean\`, \`git stash -u\` or anything else that
@@ -238,7 +248,7 @@ reached the kernel kills processes at random, you among them.
 - Run one test suite or static-analysis run at a time, one package after the other. Never start
   several in parallel, and never put them in the background with \`&\`, \`nohup\` or \`setsid\`.
 - Anything you start and leave running is stopped when your iteration ends; database servers are
-  the exception.`,
+  the exception.${toolsSection()}`,
   );
 
   if (input.testSection != null && input.testSection !== '') sections.push(input.testSection);
@@ -273,16 +283,50 @@ ${
 }
 
 /**
+ * What the runner image gives an agent beyond git and Node (runner/Dockerfile,
+ * "the project toolchain"). Change the two together.
+ *
+ * Before the image had PHP, an agent on a PHP repository either spent minutes
+ * installing it into /tmp or stopped to ask whether to commit untested work.
+ * Saying what is here keeps it from doing either. A session container is
+ * kept for the session's whole life, so one started from an older image has
+ * none of this, and the last paragraph covers that case.
+ */
+function toolsSection(): string {
+  return `
+
+### What this container has
+
+Besides git, Node 22 and the usual shell tools: PHP with Composer and the extensions Laravel apps
+use, PostgreSQL with pgvector, and Python 3. Do not install any of these yourself.
+
+- When \`vendor/\` or \`node_modules/\` is missing, install it (\`composer install\`, \`npm ci\`) before
+  you run a check.
+- PostgreSQL is installed but not running. When the tests need it, first try
+  \`pg_isready -h 127.0.0.1 -p <port>\`: an earlier iteration may have left one running. Otherwise
+  start one yourself, on the port and with the roles and databases the project's test config
+  names: \`initdb -D /tmp/pgdata -U postgres --auth=trust\`, then
+  \`pg_ctl -D /tmp/pgdata -o "-p <port> -F" -l /tmp/pg.log -w start\`.
+
+If \`php\` is missing, this container was started from an older image. Do not try to install it,
+and do not ask: the NOT VERIFIED rule above covers it.`;
+}
+
+/**
  * When to stop and ask (decisions US-003).
  *
  * The tool's own description says what it is for; this says when an iteration
  * should reach for it, which is a different question and the one that decides
- * whether the feature helps or hurts. Two failure modes are worth more than
- * the words it takes to prevent them: an agent that asks instead of reading
- * the code turns a build into a chat, and an agent that never asks guesses at
- * a decision that was not its to make and throws a story's work away. So the
- * bar is named explicitly, and so is the cost of waiting — which is nothing,
- * because the clock stops.
+ * whether the feature helps or hurts. An agent that asks instead of reading
+ * the code turns a build into a chat. One that never asks guesses at a
+ * decision that was not its to make and throws a story's work away.
+ *
+ * The bar is functional behaviour only. The operator answers questions about
+ * what the product does. Questions about how it is built, where a test goes,
+ * or whether untested work may be committed were most of what got asked, and
+ * the operator wants none of them, so the prompt names them as the agent's to
+ * decide. The answers the operator kept giving are in the finishing section,
+ * because they hold even for an iteration that cannot ask.
  */
 function askSection(): string {
   return `
@@ -292,28 +336,36 @@ function askSection(): string {
 ## chief-web: when you need a decision
 
 You have one tool for this: \`ask_operator\`. It puts your question in front of the operator and
-waits for their answer, and the iteration's clock is stopped for as long as it waits — a question
-costs you no part of your budget, however long it takes to answer.
+waits for their answer, and the iteration's clock is stopped for as long as it waits.
 
-Ask when, and only when, **a decision is genuinely not yours to make**:
+The operator answers **functional** questions only: how the product should behave for the
+people who use it. Ask when, and only when:
 
-- the PRD and the code leave a product question open, and the two readings lead to different work;
-- two designs are both defensible and the choice is not reversible in a later story;
-- doing the story properly needs something outside its scope (a schema change, a new dependency,
-  touching a module the PRD never mentions);
-- what you found contradicts the story — the behaviour it asks for is already there, or cannot
-  work as written.
+- the PRD and the code leave open what a user sees, can do or is told, or which business rule
+  applies, and the readings lead to behaviour a user would notice; or
+- the story asks for behaviour that contradicts what the PRD says to keep or what the app already
+  does, or that cannot work for its users as written.
 
-Do not ask for anything you can settle yourself. Read the code, the PRD, \`progress.md\` and the
-git history first; a question whose answer is in the repository is a question that wastes an
-operator's attention and your own turn. Never ask for permission to proceed, for a review of work
-you have already done, or for help with an error — those are yours. One question per call, and
-only while you are actually blocked on it.
+Everything else is yours to decide. Do not ask about it:
 
-When you ask: say in one or two sentences what you have established, offer the concrete options
-you can see, and recommend one. If nobody answers, you are told so — then take the most
-conservative option, write the question and the choice you made under \`## Open Questions\` in the
-PRD and in your \`progress.md\` entry, and finish the story on that basis.`;
+- how to build it: design, structure, where code and tests go, module boundaries, schema,
+  dependencies, naming;
+- an acceptance criterion whose technical detail cannot hold as written: keep its intent;
+- a test that fails without your change, tooling, and how to verify your work;
+- whether to commit or mark the story done (see "finishing the story" above).
+
+For these, pick what keeps the PRD's intent and fits the codebase, and write the choice and the
+reason in your \`progress.md\` entry. The code review reads it there. Read the code, the PRD,
+\`progress.md\` and the git history before you ask anything at all. Never ask for permission
+("may I…", "should I…"), for a review of work you have already done, or for help with an error.
+
+When you do ask, write the question and the options in terms of what someone using the product
+sees or does, so the operator can answer without opening the code: no class, method, file or test
+names in either. Put what you established in the context, in two or three sentences, and recommend
+one option. One question per call, and only while you are actually blocked on it. If nobody
+answers, you are told so. Then take the most conservative option, write the question and the
+choice you made under \`## Open Questions\` in the PRD and in your \`progress.md\` entry, and finish
+the story on that basis.`;
 }
 
 /** Where this agent works: its story worktree, or the clone. */
