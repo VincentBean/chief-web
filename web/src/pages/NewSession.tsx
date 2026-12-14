@@ -19,7 +19,7 @@ import {
 } from '../api.ts';
 import { describeError, useAppData } from '../data.tsx';
 import { Icon } from '../Icon.tsx';
-import { Link, navigate } from '../router.tsx';
+import { Link, navigate, useLocation } from '../router.tsx';
 import { fromLocalParts, normaliseTime } from '../schedule.ts';
 import { useToast } from '../toast.tsx';
 import { Notice, PageHeader, Panel, Skeleton } from '../ui.tsx';
@@ -38,9 +38,14 @@ const ACCOUNT_ERRORS = new Set(['claude_account_unknown', 'claude_account_not_au
 export function NewSession() {
   const { sessions, repositories, claude, refresh } = useAppData();
   const toast = useToast();
+  const { search } = useLocation();
   const usable = (repositories ?? []).filter((repository) => repository.keyConfigured);
+  /** `?after=<session id>`: "New session after this one" on a session page. */
+  const after = (sessions ?? []).find((session) => session.id === new URLSearchParams(search).get('after')) ?? null;
 
   const [repositoryId, setRepositoryId] = useState('');
+  /** The session to build after; `''` builds on its own, null follows `?after=`. */
+  const [parentSessionId, setParentSessionId] = useState<string | null>(null);
   const [name, setName] = useState('');
   const [baseBranch, setBaseBranch] = useState('');
   const [prTargetBranch, setPrTargetBranch] = useState<PrTargetBranch>('main');
@@ -84,9 +89,16 @@ export function NewSession() {
 
   // The first usable repository is the default, and the base branch follows
   // the repository until the operator overrides it.
-  const selected = usable.find((r) => r.id === repositoryId) ?? usable[0] ?? null;
+  const selected =
+    usable.find((r) => r.id === (repositoryId === '' ? after?.repositoryId : repositoryId)) ?? usable[0] ?? null;
   const effectiveBase = baseBranch === '' ? (selected?.defaultBaseBranch ?? 'main') : baseBranch;
   const effectiveOpenPullRequest = openPullRequest ?? selected?.openPullRequestDefault ?? true;
+  // A session can build after any of its repository's sessions that is not
+  // merged yet; once merged, its work is simply in the base branch.
+  const parentChoices = (sessions ?? []).filter(
+    (session) => session.repositoryId === selected?.id && session.status !== 'merged',
+  );
+  const parent = parentChoices.find((session) => session.id === (parentSessionId ?? after?.id)) ?? null;
   const trimmedName = name.trim();
   const trimmedFeedback = feedback.trim();
   const feedbackTooLong = trimmedFeedback.length > MAX_FEEDBACK_LENGTH;
@@ -131,6 +143,7 @@ export function NewSession() {
     }
     input.maxParallelStories = parallel;
     if (claudeAccountId !== null) input.claudeAccountId = claudeAccountId;
+    if (parent !== null) input.parentSessionId = parent.id;
     if (effectiveBase.trim() !== '') input.baseBranch = effectiveBase.trim();
     if (feedbackTooLong) {
       setError(`Feedback can be at most ${MAX_FEEDBACK_LENGTH.toLocaleString()} characters.`);
@@ -214,6 +227,7 @@ export function NewSession() {
                     onChange={(event) => {
                       setRepositoryId(event.target.value);
                       setBaseBranch('');
+                      setParentSessionId('');
                     }}
                   >
                     {usable.map((repository) => (
@@ -276,6 +290,37 @@ export function NewSession() {
                     </select>
                     <p className="field__hint">Opened when the last story is done.</p>
                   </div>
+                </div>
+
+                <div className="field">
+                  <label className="field__label" htmlFor="session-parent">
+                    Builds after
+                  </label>
+                  <select
+                    id="session-parent"
+                    className="field__input"
+                    value={parent?.id ?? ''}
+                    onChange={(event) => setParentSessionId(event.target.value)}
+                    aria-describedby="session-parent-hint"
+                  >
+                    <option value="">Nothing: builds on its own</option>
+                    {parentChoices.map((session) => (
+                      <option key={session.id} value={session.id}>
+                        {session.name} · {session.status}
+                      </option>
+                    ))}
+                  </select>
+                  <p className="field__hint" id="session-parent-hint">
+                    {parent === null ? (
+                      'Pick a session to build this one on top of it.'
+                    ) : (
+                      <>
+                        Starts once <strong>{parent.name}</strong> is built, from{' '}
+                        <code className="mono">{parent.featureBranch}</code>. Its pull request stays a draft until that
+                        one is merged.
+                      </>
+                    )}
+                  </p>
                 </div>
 
                 <div className="field__row">

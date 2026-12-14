@@ -2551,3 +2551,130 @@ describe('delivering a session with pull request turned off', () => {
     assert.equal(world.reload().status, 'finished');
   });
 });
+
+describe('delivering a session built after another one (docs/sessions.md#building-after-another-session)', () => {
+  /** A parent session in the same repository, and the world's session stacked on its branch. */
+  function stacked(world: World, parentStatus: Session['status']): Session {
+    const parent =
+      updateSession(
+        world.db,
+        createSession(world.db, {
+          repositoryId: world.session.repositoryId,
+          name: 'support-models',
+          baseBranch: 'main',
+          prTargetBranch: 'develop',
+        }).id,
+        { status: parentStatus, prUrl: 'https://github.com/acme/demo/pull/6' },
+      ) ?? (undefined as never);
+    updateSession(world.db, world.session.id, { parentSessionId: parent.id, stackedOn: parent.featureBranch });
+    return parent;
+  }
+
+  /** A stacking step that records what it was asked and catches up in the row only. */
+  function fakeStacking(world: World): {
+    catchUps: string[];
+    releases: string[];
+    catchUp: (session: Session) => Promise<{ ok: boolean; conflicted: boolean; message: string }>;
+    release: (session: Session) => Promise<string | null>;
+  } {
+    const fake = {
+      catchUps: [] as string[],
+      releases: [] as string[],
+      catchUp: (session: Session) => {
+        fake.catchUps.push(session.id);
+        updateSession(world.db, session.id, { stackedOn: session.prTargetBranch });
+        return Promise.resolve({ ok: true, conflicted: false, message: 'Merged.' });
+      },
+      release: (session: Session) => {
+        fake.releases.push(session.id);
+        return Promise.resolve(null);
+      },
+    };
+    return fake;
+  }
+
+  it("opens the pull request against the parent's branch and keeps it a draft", async () => {
+    const world = new World();
+    const parent = stacked(world, 'pr-open');
+    const opener = new FakeOpener();
+    const stacking = fakeStacking(world);
+    const delivery = createDeliveryService(
+      world.config, world.db, world.containers, world.exec, opener,
+      null, null, undefined, null, stacking,
+    );
+
+    const result = await delivery.complete(world.session, world.stories()).then(() => world.reload());
+
+    assert.equal(opener.calls[0]?.input.base, 'chief/support-models');
+    assert.match(opener.calls[0]?.input.body ?? '', /`chief\/add-login` → `chief\/support-models`/);
+    assert.match(opener.calls[0]?.input.body ?? '', /Builds on \[session \*\*support-models\*\*\]\(https:\/\/github\.com\/acme\/demo\/pull\/6\)/);
+    assert.deepEqual(opener.ready, [], 'still a draft');
+    assert.deepEqual(stacking.catchUps, []);
+    assert.equal(result.status, 'pr-open');
+    assert.equal(result.stackedOn, parent.featureBranch);
+  });
+
+  it('catches up first and opens against the PR target when the parent is already merged', async () => {
+    const world = new World();
+    stacked(world, 'merged');
+    const opener = new FakeOpener();
+    const stacking = fakeStacking(world);
+    const delivery = createDeliveryService(
+      world.config, world.db, world.containers, world.exec, opener,
+      null, null, undefined, null, stacking,
+    );
+
+    await delivery.complete(world.session, world.stories());
+
+    assert.deepEqual(stacking.catchUps, [world.session.id]);
+    assert.equal(opener.calls[0]?.input.base, 'develop');
+    assert.doesNotMatch(opener.calls[0]?.input.body ?? '', /Builds on/);
+    assert.equal(opener.ready.length, 1, 'marked ready');
+    assert.equal(world.reload().status, 'pr-open');
+  });
+
+  it('fails at the push stage when the branch cannot catch up', async () => {
+    const world = new World();
+    stacked(world, 'merged');
+    const opener = new FakeOpener();
+    const stacking = {
+      ...fakeStacking(world),
+      catchUp: () => Promise.resolve({ ok: false, conflicted: false, message: 'Pushing "chief/add-login" failed.' }),
+    };
+    const delivery = createDeliveryService(
+      world.config, world.db, world.containers, world.exec, opener,
+      null, null, undefined, null, stacking,
+    );
+
+    await delivery.complete(world.session, world.stories());
+
+    assert.equal(opener.calls.length, 0);
+    assert.equal(world.reload().status, 'failed');
+    assert.equal(world.reload().failureStage, 'push');
+  });
+
+  it('releases the stacked way when the parent is merged while the delivery runs', async () => {
+    const world = new World();
+    const parent = stacked(world, 'pr-open');
+    // Somebody merges the parent the moment this pull request is opened.
+    class MergingOpener extends FakeOpener {
+      override open(...args: Parameters<FakeOpener['open']>): ReturnType<FakeOpener['open']> {
+        updateSession(world.db, parent.id, { status: 'merged' });
+        return super.open(...args);
+      }
+    }
+    const opener = new MergingOpener();
+    const stacking = fakeStacking(world);
+    const delivery = createDeliveryService(
+      world.config, world.db, world.containers, world.exec, opener,
+      null, null, undefined, null, stacking,
+    );
+
+    await delivery.complete(world.session, world.stories());
+
+    assert.equal(opener.calls[0]?.input.base, 'chief/support-models');
+    assert.deepEqual(stacking.releases, [world.session.id]);
+    assert.deepEqual(opener.ready, [], 'the stacking step marks it ready, not the plain undraft');
+    assert.equal(world.reload().status, 'pr-open');
+  });
+});

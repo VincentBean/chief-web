@@ -2,8 +2,13 @@ import { BuildError, type BuildService } from '../build/index.js';
 import { type Database, getSession, nowIso, type Session } from '../db/index.js';
 import { SessionError, type SessionService } from '../sessions/index.js';
 
-/** How a start through the agent API ended up. */
-export type AgentStartOutcome = 'started' | 'queued' | 'scheduled';
+/**
+ * How a start through the agent API ended up. `waiting_for_parent` is a
+ * session that builds after another one which is not built yet
+ * (docs/sessions.md#building-after-another-session): it is on the queue and
+ * starts by itself once that one is.
+ */
+export type AgentStartOutcome = 'started' | 'queued' | 'scheduled' | 'waiting_for_parent';
 
 /** The fields of a session the token holder is shown after a start. */
 export interface AgentStartSession {
@@ -13,6 +18,15 @@ export interface AgentStartSession {
   readonly branch: string;
   readonly scheduledStartAt: string | null;
   readonly maxParallelStories: number;
+  /** The session it builds after, or null. */
+  readonly parentSessionId: string | null;
+}
+
+/** The parent a started session waits for. */
+export interface AgentWaitingFor {
+  readonly id: string;
+  readonly name: string;
+  readonly status: string;
 }
 
 export interface AgentStartSuccess {
@@ -22,6 +36,8 @@ export interface AgentStartSuccess {
   readonly queued: boolean;
   readonly queuePosition: number | null;
   readonly message: string;
+  /** With `outcome: 'waiting_for_parent'`: the session it waits for. */
+  readonly waitingForParent?: AgentWaitingFor;
 }
 
 export interface AgentStartFailure {
@@ -131,6 +147,18 @@ export async function startAgentSession(
 function fromBuild(db: Database, builds: BuildService, found: Session): AgentStartSuccess {
   const build = builds.status(found.id);
   const shown = agentSessionView(getSession(db, found.id) ?? found);
+  if (build.waitingForParent !== null) {
+    const parent = build.waitingForParent;
+    return {
+      ok: true,
+      session: shown,
+      outcome: 'waiting_for_parent',
+      queued: build.queued,
+      queuePosition: build.queuePosition,
+      message: `"${shown.name}" is ready and starts by itself once "${parent.name}" is built (it is ${parent.status} now).`,
+      waitingForParent: { id: parent.id, name: parent.name, status: parent.status },
+    };
+  }
   return build.queued
     ? {
         ok: true,
@@ -159,5 +187,6 @@ export function agentSessionView(session: Session): AgentStartSession {
     branch: session.featureBranch,
     scheduledStartAt: session.scheduledStartAt,
     maxParallelStories: session.maxParallelStories,
+    parentSessionId: session.parentSessionId,
   };
 }

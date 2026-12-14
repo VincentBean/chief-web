@@ -938,3 +938,58 @@ function createSessionRow(f: Fixture, name = 'add-login'): string {
     prTargetBranch: 'main',
   }).id;
 }
+
+describe('sessions that build after another one (docs/sessions.md#building-after-another-session)', () => {
+  it('shows the parent, the children and what the parent holds back', async () => {
+    const f = await fixture();
+    const parent = createSessionRow(f, 'support-models');
+    const child = createSessionRow(f, 'support-board');
+    f.service.setParent(child, parent);
+
+    const childView = f.service.get(child);
+    assert.equal(childView?.parent?.name, 'support-models');
+    assert.equal(childView?.waitingForParent, true);
+    assert.equal(childView?.draftHeldForParent, false);
+    assert.deepEqual(f.service.get(parent)?.children.map((link) => link.name), ['support-board']);
+
+    updateSession(f.db, parent, { status: 'pr-open' });
+    updateSession(f.db, child, {
+      status: 'pr-open',
+      stackedOn: 'chief/support-models',
+      prUrl: 'https://github.com/acme/demo/pull/9',
+    });
+    const held = f.service.get(child);
+    assert.equal(held?.waitingForParent, false);
+    assert.equal(held?.draftHeldForParent, true);
+    assert.equal(held?.stackedOn, 'chief/support-models');
+
+    updateSession(f.db, parent, { status: 'merged' });
+    assert.equal(f.service.get(child)?.draftHeldForParent, false);
+  });
+
+  it('refuses a loop, and a new parent once the build has started, but always lets go', async () => {
+    const f = await fixture();
+    const first = createSessionRow(f, 'first');
+    const second = createSessionRow(f, 'second');
+    f.service.setParent(second, first);
+
+    assert.throws(() => f.service.setParent(first, second), { name: 'SessionError', message: /loop/ });
+    assert.throws(() => f.service.setParent(first, first), { message: /cannot build after itself/ });
+
+    updateSession(f.db, second, { status: 'building', stackedOn: 'chief/first' });
+    assert.throws(() => f.service.setParent(second, first), { message: /already started from its branch/ });
+    assert.equal(f.service.setParent(second, null).parent, null);
+  });
+
+  it('turns the children of a deleted parent into ordinary sessions', async () => {
+    const f = await fixture();
+    const parent = createSessionRow(f, 'parent');
+    const child = createSessionRow(f, 'child');
+    f.service.setParent(child, parent);
+
+    await f.service.delete(parent);
+
+    assert.equal(f.service.get(child)?.parent, null);
+    assert.equal(getSession(f.db, child)?.parentSessionId, null);
+  });
+});

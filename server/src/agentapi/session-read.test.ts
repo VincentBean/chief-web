@@ -85,6 +85,9 @@ describe('GET /api/agent/sessions/:id', () => {
         maxParallelStories: 3,
         queued: false,
         queuePosition: null,
+        parent: null,
+        waitingForParent: false,
+        draftHeldForParent: false,
       },
       url: `${baseUrl}/sessions/${id}`,
     });

@@ -4689,3 +4689,106 @@ A feature with a test story.
     assert.ok(!testRuns.calls.includes('finish TEST-001'), 'nothing prepared, nothing to finish');
   });
 });
+
+describe('a session built after another one (docs/sessions.md#building-after-another-session)', () => {
+  function stackedWorld(prepare?: (session: Session) => Promise<Session>) {
+    const world = new World();
+    const parent = world.session;
+    const child = updateSession(world.db, world.addSession('add-logout').id, { parentSessionId: parent.id }) ?? (undefined as never);
+    const prepared: string[] = [];
+    const builds = createBuildService(
+      world.config,
+      world.db,
+      world.containers,
+      world.runner,
+      undefined,
+      createBuildLogStore(world.config, world.db),
+      undefined,
+      null,
+      null,
+      null,
+      {
+        prepare: (session: Session, containerId: string): Promise<Session> => {
+          prepared.push(`${session.name}@${containerId}`);
+          if (prepare !== undefined) return prepare(session);
+          return Promise.resolve(updateSession(world.db, session.id, { stackedOn: parent.featureBranch }) ?? session);
+        },
+      },
+    );
+    /** The agent finishes the whole PRD of whichever session it runs for. */
+    world.runner.behaviour = (invocation): void => {
+      const session = getSession(world.db, invocation.sessionId) ?? (undefined as never);
+      world.markDone('US-002', session);
+      world.markDone('US-001', session);
+      world.runner.commit();
+    };
+    return { world, parent, child, builds, prepared };
+  }
+
+  it('queues a start until the parent is built, without taking a slot', async () => {
+    const { world, parent, child, builds } = stackedWorld();
+
+    const view = await builds.start(child.id);
+
+    assert.equal(view.status, 'ready');
+    assert.equal(view.queued, true);
+    assert.deepEqual(view.waitingForParent, { id: parent.id, name: 'add-login', status: 'ready' });
+    await builds.pump();
+    assert.deepEqual(world.containerStarts, [], 'the pump leaves it waiting');
+    assert.equal(builds.freeSlots(), builds.pool().max);
+    assert.equal(world.status(child), 'ready');
+  });
+
+  it('serves the queue behind it while it waits', async () => {
+    const { world, child, builds } = stackedWorld();
+    const other = world.addSession('add-signup');
+    await builds.start(child.id);
+    builds.enqueue('session', other.id);
+
+    await builds.pump();
+    await builds.whenIdle(other.id);
+
+    assert.ok(world.containerStarts.includes(other.id));
+    assert.ok(!world.containerStarts.includes(child.id), 'the waiting session was not started');
+    assert.equal(world.status(other), 'finished');
+    assert.equal(world.status(child), 'ready');
+  });
+
+  it("starts by itself once the parent is built, from the parent's branch", async () => {
+    const { world, parent, child, builds, prepared } = stackedWorld();
+    await builds.start(child.id);
+
+    updateSession(world.db, parent.id, { status: 'pr-open' });
+    await builds.pump();
+    await builds.whenIdle(child.id);
+
+    assert.deepEqual(prepared, ['add-logout@container-add-logout']);
+    assert.equal(getSession(world.db, child.id)?.stackedOn, 'chief/add-login');
+    assert.equal(world.status(child), 'finished');
+    assert.equal(builds.status(child.id).waitingForParent, null);
+  });
+
+  it('never waits again once its branch is on the parent, whatever the parent does', async () => {
+    const { world, parent, child, builds } = stackedWorld();
+    updateSession(world.db, child.id, { stackedOn: parent.featureBranch, status: 'failed' });
+
+    await builds.start(child.id);
+    await builds.whenIdle(child.id);
+
+    assert.equal(world.status(child), 'finished');
+  });
+
+  it('refuses to start when the branch cannot be put on the parent, and stays ready', async () => {
+    const { world, parent, child, builds } = stackedWorld(() => Promise.reject(new Error('CONFLICT (content): app.ts')));
+    updateSession(world.db, parent.id, { status: 'pr-open' });
+
+    await assert.rejects(builds.start(child.id), (error: unknown) => {
+      assert.ok(error instanceof BuildError);
+      assert.equal(error.code, 'stack_failed');
+      assert.match(error.message, /CONFLICT \(content\): app\.ts/);
+      return true;
+    });
+    assert.equal(world.status(child), 'ready');
+    assert.deepEqual(world.runner.invocations, []);
+  });
+});

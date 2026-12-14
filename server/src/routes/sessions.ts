@@ -203,6 +203,22 @@ export function createSessionsRouter(sessions: SessionService): Router {
     }
   });
 
+  // Sets or clears the session this one builds after
+  // (docs/sessions.md#building-after-another-session). `parentSessionId: null`
+  // clears it; a new parent is refused once the first build started.
+  router.put('/sessions/:id/parent', (req, res) => {
+    const parsed = parseSetParent(req.body);
+    if ('error' in parsed) {
+      res.status(400).json(parsed);
+      return;
+    }
+    try {
+      res.status(200).json(sessions.setParent(req.params.id, parsed.parentSessionId));
+    } catch (cause: unknown) {
+      respondWithFailure(res, cause);
+    }
+  });
+
   // "Back to planning": the same transition in reverse.
   router.delete('/sessions/:id/ready', (req, res) => {
     try {
@@ -532,6 +548,9 @@ export function parseCreate(body: unknown): CreateSessionRequest | Invalid {
   const maxParallelStories = parseMaxParallelStories(input);
   if ('error' in maxParallelStories) return maxParallelStories;
 
+  const parent = parseParentSessionId(input);
+  if ('error' in parent) return parent;
+
   return {
     repositoryId,
     name,
@@ -547,7 +566,45 @@ export function parseCreate(body: unknown): CreateSessionRequest | Invalid {
     ...effort,
     ...claudeAccount,
     ...maxParallelStories,
+    ...(parent.parentSessionId === undefined || parent.parentSessionId === null
+      ? {}
+      : { parentSessionId: parent.parentSessionId }),
   };
+}
+
+/**
+ * `parentSessionId`: the session to build after
+ * (docs/sessions.md#building-after-another-session). Absent or `null` is none;
+ * anything else must be a non-empty string. Whether it names a session of the
+ * same repository is the service's to check.
+ */
+function parseParentSessionId(input: Record<string, unknown>): { parentSessionId?: string | null } | Invalid {
+  if (!('parentSessionId' in input) || input.parentSessionId === undefined) return {};
+  const raw = input.parentSessionId;
+  if (raw === null) return { parentSessionId: null };
+  if (typeof raw !== 'string' || raw.trim() === '') {
+    return {
+      error: 'invalid_parent_session',
+      message: 'parentSessionId must be the id of a session, or null for none.',
+    };
+  }
+  return { parentSessionId: raw.trim() };
+}
+
+/** The body of `PUT /sessions/:id/parent`: required, `null` clears it. */
+export function parseSetParent(body: unknown): { parentSessionId: string | null } | Invalid {
+  const badBody = invalidBody(body);
+  if (badBody) return badBody;
+  const input = body as Record<string, unknown>;
+  if (!('parentSessionId' in input)) {
+    return {
+      error: 'invalid_parent_session',
+      message: 'parentSessionId is required; send null to build on its own.',
+    };
+  }
+  const parsed = parseParentSessionId(input);
+  if ('error' in parsed) return parsed;
+  return { parentSessionId: parsed.parentSessionId ?? null };
 }
 
 function isPrTarget(value: string): value is PrTargetBranch {

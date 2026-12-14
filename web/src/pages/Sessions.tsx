@@ -395,7 +395,18 @@ function SessionRow({
             <FeedbackBadge session={session} />
             <DraftBadge session={session} />
             <PlaneBadge session={session} />
-            {session.queuePosition !== null && <span className="badge badge--wait">queued #{session.queuePosition}</span>}
+            {session.waitingForParent && session.parent !== null ? (
+              <span className="badge badge--wait" title={`Starts once ${session.parent.name} is built`}>
+                waits for {session.parent.name}
+              </span>
+            ) : (
+              session.queuePosition !== null && <span className="badge badge--wait">queued #{session.queuePosition}</span>
+            )}
+            {session.parent !== null && !session.waitingForParent && session.status !== 'merged' && (
+              <span className="badge badge--neutral" title={session.draftHeldForParent ? `Draft until ${session.parent.name} is merged` : `Builds after ${session.parent.name}`}>
+                after {session.parent.name}
+              </span>
+            )}
           </span>
           {accountName !== null && <span className="cell-stack__meta">{accountName}</span>}
           <span className="cell-stack__meta">

@@ -20,6 +20,7 @@ import {
   getSession,
   isScheduleMissed,
   isValidSessionName,
+  listChildSessions,
   listOpenPlanningQuestions,
   listSessions,
   listStories,
@@ -52,6 +53,7 @@ import {
   getExplicitDefaultClaudeAccountId,
 } from '../settings/index.js';
 import { hasPrivateKey } from '../ssh/index.js';
+import { awaitedParent, draftHeldFor, wouldCycle } from '../stack/rules.js';
 import { runSessionSetup, type SessionExecutor, type SetupResult } from './setup.js';
 import type { VoiceEventSink } from '../voice/events.js';
 
@@ -234,6 +236,23 @@ export interface SessionView {
    */
   readonly maxParallelStories: number;
   /**
+   * The session this one builds after (docs/sessions.md#building-after-another-session),
+   * or `null`. It starts only once that one is built, branches off its branch,
+   * and keeps its pull request a draft until that one is merged.
+   */
+  readonly parent: SessionLinkView | null;
+  /** The sessions that build after this one, oldest first. */
+  readonly children: readonly SessionLinkView[];
+  /**
+   * The branch the feature branch was put on top of when its first build
+   * started — the parent's, or the PR target once it caught up — or `null`.
+   */
+  readonly stackedOn: string | null;
+  /** True while a start waits for the parent to be built; it is queued meanwhile. */
+  readonly waitingForParent: boolean;
+  /** True while the open pull request is kept a draft until the parent is merged. */
+  readonly draftHeldForParent: boolean;
+  /**
    * Story progress for the dashboard's `4/9 done`. Both are 0 until the
    * session has been marked ready and its PRD parsed into stories.
    */
@@ -246,6 +265,15 @@ export interface SessionView {
   readonly cloned: boolean;
   readonly createdAt: string;
   readonly updatedAt: string;
+}
+
+/** Another session as a session view links to it: its parent or one of its children. */
+export interface SessionLinkView {
+  readonly id: string;
+  readonly name: string;
+  readonly status: SessionStatus;
+  readonly featureBranch: string;
+  readonly prUrl: string | null;
 }
 
 /**
@@ -328,6 +356,11 @@ export interface CreateSessionRequest {
   readonly pendingPrd?: string | null;
   /** The parallel-story limit; omitted takes the default of 3. */
   readonly maxParallelStories?: number;
+  /**
+   * The session this one builds after (docs/sessions.md#building-after-another-session):
+   * a session of the same repository. Omitted or null builds on its own.
+   */
+  readonly parentSessionId?: string | null;
 }
 
 /** The longest feedback a session is started from (voice feedback US-001), after trimming. */
@@ -436,6 +469,9 @@ export class SessionService {
     if (request.claudeAccountId !== undefined && request.claudeAccountId !== null) {
       this.requireUsableAccount(request.claudeAccountId);
     }
+    if (request.parentSessionId !== undefined && request.parentSessionId !== null) {
+      this.requireParent(repository.id, request.parentSessionId, null);
+    }
     if (!hasPrivateKey(this.config, repository.id)) {
       throw new SessionError(
         400,
@@ -472,6 +508,7 @@ export class SessionService {
         effort: request.effort ?? null,
         claudeAccountId: request.claudeAccountId ?? null,
         pendingPrd: request.pendingPrd ?? null,
+        parentSessionId: request.parentSessionId ?? null,
         ...(request.maxParallelStories === undefined
           ? {}
           : { maxParallelStories: request.maxParallelStories }),
@@ -492,6 +529,7 @@ export class SessionService {
       repository: repository.id,
       name: session.name,
       featureBranch: session.featureBranch,
+      ...(session.parentSessionId === null ? {} : { parent: session.parentSessionId }),
     });
 
     return this.setup(session.id);
@@ -812,6 +850,73 @@ export class SessionService {
     return this.toView(updated);
   }
 
+  /**
+   * Sets or clears the session this one builds after
+   * (docs/sessions.md#building-after-another-session).
+   *
+   * A parent can be chosen until the first build starts: from then on the
+   * branch sits on top of the parent's, and changing the parent would not
+   * move it. Clearing is allowed until the pull request is merged, and turns
+   * it back into an ordinary session: a start no longer waits, and a pull
+   * request held as a draft is moved to the PR target and marked ready on
+   * the next pull request sync.
+   */
+  setParent(id: string, parentSessionId: string | null): SessionView {
+    const session = this.requireSession(id);
+    if (parentSessionId !== null) {
+      if (session.stackedOn !== null || (session.status !== 'pending' && session.status !== 'ready')) {
+        throw new SessionError(
+          409,
+          'parent_session_locked',
+          `The build of "${session.name}" has already started from its branch, so the session it builds after can no longer be changed. You can still remove it.`,
+        );
+      }
+      this.requireParent(session.repositoryId, parentSessionId, session.id);
+    } else if (session.status === 'merged') {
+      throw new SessionError(
+        409,
+        'parent_session_locked',
+        `The session "${session.name}" builds after can no longer be changed: its pull request has already been merged.`,
+      );
+    }
+
+    const updated = updateSession(this.db, session.id, { parentSessionId }) ?? session;
+    logger.info(parentSessionId === null ? 'session no longer builds after another' : 'session builds after another', {
+      session: session.id,
+      name: session.name,
+      parent: parentSessionId,
+    });
+    return this.toView(updated);
+  }
+
+  /**
+   * A session another one may build after: it exists, it is of the same
+   * repository, and choosing it closes no loop.
+   */
+  private requireParent(repositoryId: string, parentId: string, childId: string | null): Session {
+    const parent = getSession(this.db, parentId);
+    if (parent === null) {
+      throw new SessionError(400, 'parent_session_not_found', 'There is no session with that id to build after.');
+    }
+    if (parent.repositoryId !== repositoryId) {
+      throw new SessionError(
+        400,
+        'invalid_parent_session',
+        `"${parent.name}" is a session of another repository; a session can only build after one of its own repository.`,
+      );
+    }
+    if (childId !== null && (parentId === childId || wouldCycle(this.db, childId, parentId))) {
+      throw new SessionError(
+        400,
+        'invalid_parent_session',
+        parentId === childId
+          ? 'A session cannot build after itself.'
+          : `"${parent.name}" already builds after this session, directly or further down the line, so this would be a loop.`,
+      );
+    }
+    return parent;
+  }
+
   /** The pinned default account, resolved once per list rather than once per row. */
   private pinnedDefaultAccountId(): string | null {
     return getExplicitDefaultClaudeAccountId(this.db);
@@ -1063,6 +1168,20 @@ export class SessionService {
     return issue === null ? null : { ref: issue.ref, url: issue.url };
   }
 
+  /** The session's parent and children, and what the parent holds back. */
+  private lineage(
+    session: Session,
+  ): Pick<SessionView, 'parent' | 'children' | 'stackedOn' | 'waitingForParent' | 'draftHeldForParent'> {
+    const parent = session.parentSessionId === null ? null : getSession(this.db, session.parentSessionId);
+    return {
+      parent: parent === null ? null : linkView(parent),
+      children: listChildSessions(this.db, session.id).map(linkView),
+      stackedOn: session.stackedOn,
+      waitingForParent: awaitedParent(this.db, session) !== null,
+      draftHeldForParent: session.prUrl !== null && draftHeldFor(this.db, session) !== null,
+    };
+  }
+
   private toView(session: Session, pinnedDefault = this.pinnedDefaultAccountId()): SessionView {
     const pinned = session.claudeAccountId ?? pinnedDefault;
     const repository = getRepository(this.db, session.repositoryId);
@@ -1101,12 +1220,23 @@ export class SessionService {
       automaticClaudeAccount: pinned === null,
       failoverClaudeAccountId: session.failoverClaudeAccountId,
       maxParallelStories: session.maxParallelStories,
+      ...this.lineage(session),
       stories: countStories(this.db, session.id),
       cloned: isCloned(this.config, session.id),
       createdAt: session.createdAt,
       updatedAt: session.updatedAt,
     };
   }
+}
+
+function linkView(session: Session): SessionLinkView {
+  return {
+    id: session.id,
+    name: session.name,
+    status: session.status,
+    featureBranch: session.featureBranch,
+    prUrl: session.prUrl,
+  };
 }
 
 /** Absolute path of a session's `prd.md` on the data volume. */

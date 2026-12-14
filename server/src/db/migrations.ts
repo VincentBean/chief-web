@@ -1586,6 +1586,21 @@ export const MIGRATIONS: readonly Migration[] = [
       ALTER TABLE plane_issues ADD COLUMN test_report_assets TEXT;
     `,
   },
+  {
+    id: '0040_session_parent',
+    sql: `
+      -- The session this one builds after (docs/sessions.md#building-after-another-session):
+      -- it starts only once that one is built, branches off its branch, and
+      -- keeps its pull request a draft until that one is merged. Deleting the
+      -- parent leaves the child an ordinary session.
+      ALTER TABLE sessions ADD COLUMN parent_session_id TEXT REFERENCES sessions(id) ON DELETE SET NULL;
+      -- The branch the feature branch was last put on top of: the parent's
+      -- branch when its build started, then the PR target once the parent was
+      -- merged and the target merged in. NULL until the first build starts.
+      ALTER TABLE sessions ADD COLUMN stacked_on TEXT;
+      CREATE INDEX idx_sessions_parent ON sessions(parent_session_id);
+    `,
+  },
 ];
 
 /**

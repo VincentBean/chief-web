@@ -408,6 +408,7 @@ function buildView(db: Database, sessionId: string, pool: BuildPoolView): BuildV
     startedAt: null,
     queued: queued !== null,
     queuePosition: queued?.position ?? null,
+    waitingForParent: null,
     activeBuilds: pool.active,
     maxConcurrentBuilds: pool.max,
     decision: null,

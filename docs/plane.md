@@ -69,7 +69,8 @@ can earn a new ending comment later.
 ## Picking up
 
 On each poll chief-web reads the project's stories and keeps the ones in the
-pick-up status that it is not already tracking. It takes the lowest sequence
+pick-up status that it is not already tracking. A story that has sub-items is
+skipped: its [sub-items](#sub-items) are the work. It takes the lowest sequence
 number first, up to **Stories per poll**. For each one it:
 
 1. Records the story, so a slow poll can never pick it up twice.
@@ -95,6 +96,39 @@ poll if it is still in the pick-up status.
 Plane allows 60 API calls a minute. A poll costs about one call per page of 100
 stories, plus a handful per story it picks up or writes to. When Plane answers
 `429`, polling pauses until the time Plane gives, or for a minute.
+
+## Sub-items
+
+A large feature in Plane is often a parent story with sub-items, such as
+LEO-263 with LEO-264 to LEO-267 under it. chief-web builds those **one after
+another, in number order**:
+
+- **The parent is not picked up.** A story with sub-items gets no session of
+  its own, whatever its status. Its text goes to every sub-item instead: each
+  sub-item's brief has a **Part of LEO-263** section with the parent's
+  description (and its images) and the list of all sub-items, marking which one
+  is being planned.
+- **Each sub-item builds after the one before it.** When a sub-item is picked
+  up, its session [builds after](sessions.md#building-after-another-session)
+  the session of the nearest earlier sub-item chief-web picked up: LEO-265
+  after LEO-264, LEO-266 after LEO-265. It starts only once that one is built,
+  from its branch, and its pull request stays a draft until that one is merged.
+  The brief says so in a **Builds after LEO-264** section, so the planner plans
+  only what this sub-item adds, and the pick-up comment on the story says it
+  too.
+- **They are picked up in order.** A sub-item waits while an earlier sub-item
+  in the pick-up status has not become a session yet, also when creating that
+  session failed: it is picked up once that one is, or once that one leaves
+  the pick-up status. With **Stories per poll** at 1 that is one sub-item per
+  poll anyway; with more, still one per sub-item chain per poll.
+- **Only what chief-web picked up counts.** An earlier sub-item in another
+  status (backlog, done) is ignored: the next one builds after the nearest one
+  chief-web has a session for, or on its own when there is none. Move the
+  sub-items to the pick-up status together, or in order.
+
+You still mark each session ready yourself. Mark them all ready and start them:
+each one waits for the one before it. Once their pull requests are open, **Merge
+all in order** on the Pull requests page [merges the chain](sessions.md#merging-a-stack).
 
 ## The Plane page
 

@@ -14,6 +14,7 @@ import { fetchPullRequestState, GithubApiError, type PullRequestState } from '..
 import { logger } from '../lib/logger.js';
 import { removeSessionWorkspace, sessionWorkspaceDir } from '../orchestrator/index.js';
 import { getGithubToken, getPrSyncIntervalMs } from '../settings/index.js';
+import type { StackSweep } from '../stack/service.js';
 
 /**
  * Keeping the sessions with a pull request in step with GitHub (US-003).
@@ -128,6 +129,12 @@ export class PrSyncService implements PullRequestSync {
     private readonly db: Database,
     private readonly containers: SessionContainerCleanup,
     private readonly github: PullRequestStateGateway,
+    /**
+     * Releases the pull requests of sessions built after another one once
+     * that one is merged (docs/sessions.md#building-after-another-session):
+     * swept at the end of every tick, right after the merges it noticed.
+     */
+    private readonly stack: StackSweep | null = null,
   ) {}
 
   start(): void {
@@ -222,6 +229,19 @@ export class PrSyncService implements PullRequestSync {
     let changed = 0;
     for (const session of open) {
       if (await this.syncSession(session, token)) changed += 1;
+    }
+
+    // A merge this tick just wrote down is what lets a stacked pull request
+    // go: its branch catches up, it moves to the PR target and it is marked
+    // ready. A release that fails is retried by the next tick's sweep.
+    if (this.stack !== null) {
+      try {
+        await this.stack.sweep();
+      } catch (cause) {
+        logger.warn('could not release the pull requests of stacked sessions', {
+          error: describe(cause),
+        });
+      }
     }
     return changed;
   }
@@ -443,8 +463,9 @@ export function createPrSync(
   db: Database,
   containers: SessionContainerCleanup,
   github: PullRequestStateGateway = new GithubPullRequestStates(config),
+  stack: StackSweep | null = null,
 ): PrSyncService {
-  return new PrSyncService(config, db, containers, github);
+  return new PrSyncService(config, db, containers, github, stack);
 }
 
 function describe(cause: unknown): string {

@@ -38,6 +38,7 @@ interface ScheduleBody {
     branch: string;
     scheduledStartAt: string | null;
     maxParallelStories: number;
+    parentSessionId: string | null;
   };
   url?: string;
   error?: string;
@@ -130,6 +131,7 @@ describe('PUT /api/agent/sessions/:id/schedule', () => {
       branch: session.featureBranch,
       scheduledStartAt: '2099-09-01T02:00:00.000Z',
       maxParallelStories: 3,
+      parentSessionId: null,
     });
     assert.deepEqual(Object.keys(body).sort(), ['session', 'url']);
     assert.match(body.url ?? '', new RegExp(`/sessions/${session.id}$`));

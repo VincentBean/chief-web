@@ -613,3 +613,34 @@ describe('reading a pull request number from its URL', () => {
     assert.equal(pullRequestNumberOf(''), null);
   });
 });
+
+describe('releasing stacked pull requests (docs/sessions.md#building-after-another-session)', () => {
+  it('sweeps after every tick, once the merges it noticed are written down', async () => {
+    const w = world();
+    const parent = w.session({ name: 'parent', status: 'pr-open', prUrl: 'https://github.com/acme/demo/pull/1' });
+    w.session({ name: 'child', status: 'pr-open', prUrl: 'https://github.com/acme/demo/pull/2' });
+    w.github.merged('acme/demo', 1);
+    const seen: (string | undefined)[] = [];
+    const sync = new PrSyncService(w.config, w.db, w.containers, w.github, {
+      sweep: () => {
+        seen.push(getSession(w.db, parent.id)?.status);
+        return Promise.resolve(1);
+      },
+    });
+
+    await sync.tick();
+
+    assert.deepEqual(seen, ['merged']);
+  });
+
+  it('keeps ticking when the sweep throws', async () => {
+    const w = world();
+    w.session({ name: 'parent', status: 'pr-open', prUrl: 'https://github.com/acme/demo/pull/1' });
+    w.github.merged('acme/demo', 1);
+    const sync = new PrSyncService(w.config, w.db, w.containers, w.github, {
+      sweep: () => Promise.reject(new Error('docker is down')),
+    });
+
+    assert.equal(await sync.tick(), 1);
+  });
+});

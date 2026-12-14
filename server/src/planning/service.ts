@@ -19,6 +19,7 @@ import {
 } from '../sessions/index.js';
 import { effortFor, getPlanningModel, getTestInRunningApp } from '../settings/index.js';
 import { TerminalError } from '../terminal/index.js';
+import { buildsAfterOf } from './parent.js';
 import type { CreateTerminalInput, TerminalView } from '../terminal/index.js';
 import {
   DECIDE_DISALLOWED_TOOLS,
@@ -351,6 +352,7 @@ export class PlanningService {
               context: input.context,
               feedback: session.feedback,
               testStory: getTestInRunningApp(this.db),
+              buildsAfter: buildsAfterOf(this.config, this.db, session),
             });
 
     let terminal: TerminalView;

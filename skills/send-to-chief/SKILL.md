@@ -1,6 +1,6 @@
 ---
 name: send-to-chief
-description: Hand the current piece of work to chief-web as a new session with a ready-written PRD, pending by default or started right away when the operator asks for it. Use when the operator types /send-to-chief, or asks to "send this to chief", "hand this to chief", "let chief build this", "create a chief session for this", "send this to chief-web", "send this to chief and build it", "send this to chief and start it" or "start it in chief".
+description: Hand the current piece of work to chief-web as a new session with a ready-written PRD, pending by default or started right away when the operator asks for it, or as several sessions that build in order, each on top of the one before. Use when the operator types /send-to-chief, or asks to "send this to chief", "hand this to chief", "let chief build this", "create a chief session for this", "send this to chief-web", "send this to chief and build it", "send this to chief and start it" or "start it in chief", or to send work as sessions that build "in order" or "on top of each other".
 ---
 
 # Send to chief
@@ -106,6 +106,31 @@ coding agent can implement, test and commit in a single pass (roughly: one model
 screen, one migration). Split anything bigger. Order the stories so each one builds on the
 ones before it — schema and backend first, then API, then UI, then docs. When step 2 answered
 `"testStory": true`, end with the test story described [below](#the-test-story).
+
+### One session, or several in order
+
+One session with one PRD is the default. Send **several sessions that build in order** only when
+the operator asks for it ("one pull request per part", "in order", "each on top of the previous
+one", or when they hand you stories that must land one after another), or when the work is too
+big to review as one pull request and splits into parts that each need the one before.
+
+chief-web then chains them: each session names the one before it as its **parent**
+(`parentSessionId`). A session with a parent:
+
+- starts building only once its parent is built (every story done, branch pushed). Starting it
+  earlier is fine: it waits on the build queue and starts by itself;
+- starts from its parent's branch, so the parent's code is there when it builds;
+- opens its pull request against the parent's branch, as a draft, so it shows only its own
+  changes. Once the parent is merged, chief-web merges the PR target in, moves the pull request
+  to the target and marks it ready. The operator can merge a whole chain from the
+  **Pull requests** page with **Merge all in order**; this skill never merges anything.
+
+For a chain, write one PRD per session (each with its own stories, numbered from `US-001`, and
+its own test story when step 2 answered `true`). Each PRD covers only its own part: say in its
+`## Introduction` which session it builds after and that its work is already there, and do not
+repeat the earlier parts' stories. Name the sessions so the order shows, e.g. `csv-export-1-query`,
+`csv-export-2-route`, `csv-export-3-button`. Write each PRD to its own file,
+`$tmp/prd-<session name>.md`.
 
 ### Session name
 
@@ -249,6 +274,9 @@ Before sending anything, show the operator:
 - **Repository:** the matched repository's `name`
 - **Session name:** the slug from step 3 (feature branch `chief/<name>`)
 - **Base branch:** the repository's `defaultBaseBranch`, unless the operator chose another
+- **Builds after:** only for a session with a parent: the parent's name (a session sent earlier in
+  this chain, or one the operator named), and that it starts from that session's branch once it is
+  built, with its pull request a draft until that one is merged
 - **PR target:** `develop` when the base branch is `develop`, otherwise `main` (chief-web
   accepts only `develop` or `main`)
 - **Stories:** each story's id, title and number of acceptance criteria, in priority order —
@@ -264,6 +292,9 @@ Before sending anything, show the operator:
     show the time in their local time zone as well as the UTC `scheduledStartAt` you will send.
     A scheduled start without a request to start keeps the first line: it stays pending, and
     the time only applies once they start it in chief-web.
+
+For a chain, show the summary for every session in order, numbered, then ask once for the whole
+chain.
 
 Then ask them to confirm, e.g. "Send this to chief-web? (yes / change …)", or, when it will
 start, "Send this to chief-web and start it? (yes / change …)". The operator may change the
@@ -309,18 +340,48 @@ boolean — `--argjson`, not `--arg`, which would send the string `"true"` and b
 `body.json` holds only the session fields and the PRD, never the token. Optional fields the
 API also accepts: `codeReview` (boolean, default `false`), `openPullRequest` (boolean, defaults
 to the repository's setting), `maxParallelStories` (integer 1–10, default `3`: how many stories
-run at once; `1` builds them one by one) and `scheduledStartAt` (UTC ISO-8601, e.g.
-`2026-10-09T06:00:00Z`) — add them with `--argjson` / `--arg` only when the operator asked.
+run at once; `1` builds them one by one), `scheduledStartAt` (UTC ISO-8601, e.g.
+`2026-10-09T06:00:00Z`) and `parentSessionId` (the id of the session this one builds after) —
+add them with `--argjson` / `--arg` only when the operator asked, or for a chain.
+
+#### Sending a chain
+
+Send the sessions **one at a time, in order**, each with the previous one's `session.id` from its
+`201` response as `parentSessionId`. Wait for each response before sending the next; stop the
+chain at the first one that fails, and tell the operator which were created. Build each body
+with one extra argument, `PARENT` (empty for the first session):
+
+```bash
+set -a; [ -f .env ] && . ./.env; set +a
+TMP=/tmp/tmp.XXXXXX        # the directory from step 3
+PARENT='<session.id of the previous session, or empty for the first>'
+jq -n \
+  --arg repositoryId '<repository id>' \
+  --arg name '<session name>' \
+  --arg baseBranch '<base branch>' \
+  --arg prTargetBranch '<develop or main>' \
+  --arg parent "$PARENT" \
+  --argjson start false \
+  --rawfile prd "$TMP/prd-<session name>.md" \
+  '{repositoryId: $repositoryId, name: $name, baseBranch: $baseBranch, prTargetBranch: $prTargetBranch, start: $start, prd: $prd}
+   + (if $parent == "" then {} else {parentSessionId: $parent} end)' \
+  > "$TMP/body.json"
+```
+
+and post it with the same `curl` as above. When the chain is to start, send every session with
+`start: true`: the first builds (or queues), the rest answer `outcome: "waiting_for_parent"` and
+start by themselves, each once the one before it is built.
 
 What the status means:
 
 | Status | Body | What to do |
 | --- | --- | --- |
-| 201 | `{ "session": { "id", "name", "status", "branch", "scheduledStartAt", "maxParallelStories" }, "setup": { "ok", "message" }, "prdWritten", "url" }`, plus `"start"` when you sent `start: true` | The session was created — even when `start.ok` is `false`. Go to step 6; never send the create again. |
-| 201 `start` | `{ "ok": true, "outcome": "started" \| "queued" \| "scheduled", "queued", "queuePosition", "message" }` or `{ "ok": false, "error", "message" }` | Only present with `start: true`. The start never changes the HTTP status; read `start.ok` and `start.outcome` in step 6. On a successful start, `session.status` is already `building` or `ready`. |
+| 201 | `{ "session": { "id", "name", "status", "branch", "scheduledStartAt", "maxParallelStories", "parentSessionId" }, "setup": { "ok", "message" }, "prdWritten", "url" }`, plus `"start"` when you sent `start: true` | The session was created — even when `start.ok` is `false`. Go to step 6; never send the create again. An older chief-web sends no `parentSessionId`: it ignored the parent, so tell the operator the session builds on its own. |
+| 201 `start` | `{ "ok": true, "outcome": "started" \| "queued" \| "scheduled" \| "waiting_for_parent", "queued", "queuePosition", "message", "waitingForParent"? }` or `{ "ok": false, "error", "message" }` | Only present with `start: true`. The start never changes the HTTP status; read `start.ok` and `start.outcome` in step 6. On a successful start, `session.status` is already `building` or `ready`. |
 | 400 `invalid_start` | `{ "error", "message" }` | Nothing was created: `start` was not a JSON boolean. Rebuild `body.json` with `--argjson start true` or `--argjson start false` (never `--arg`) and send again. |
 | 400 `invalid_prd` | `{ "error", "errors": [{ "line", "message" }] }` (or a single `message`) | Nothing was created. Each `line` is a 1-based line of `prd.md`; fix exactly those problems (missing `- [ ]` criteria, a duplicated id, a bad priority or status), rebuild `body.json` and send again. Tell the operator what you fixed; if the fix changed the stories, confirm again first. |
 | 400 `invalid_session_name`, `invalid_base_branch`, `invalid_pr_target_branch`, `invalid_scheduled_start` | `{ "error", "message" }` | Nothing was created. Fix that field (quote `message`), confirm the new value with the operator, and send again. |
+| 400 `parent_session_not_found`, `invalid_parent_session` | `{ "error", "message" }` | Nothing was created: `parentSessionId` names no session, or one of another repository (quote `message`). Use the `session.id` the previous create answered with; never guess one. |
 | 401 / 429 | | As in step 2. |
 | 404 `repository_not_found` | | The repository was removed in chief-web since step 2; start over from step 2. |
 | 409 `session_name_taken` | `{ "error", "message" }` | That repository already has a session with this name. Propose a new name (e.g. append `-2` or a more specific word), get the operator's yes, and send again. |
@@ -348,6 +409,7 @@ What the `start` object means, and whether the operator has to do anything in ch
 | `start.ok: true`, `outcome: "started"` | It is **building** now. | No. They can follow it at the URL. |
 | `start.ok: true`, `outcome: "queued"` | It is ready and **waiting for a build slot**: number `start.queuePosition` in the build queue. Quote `start.message` (a Claude usage-limit hold also answers `queued`). | No — it starts by itself when a slot frees up. |
 | `start.ok: true`, `outcome: "scheduled"` | It is ready and **starts at** `session.scheduledStartAt` (give the time in their local time zone too). | No — chief-web starts it at that time. |
+| `start.ok: true`, `outcome: "waiting_for_parent"` | It is ready and **waits for** `start.waitingForParent.name` to be built; it then starts by itself from that session's branch. | No. |
 | `start.ok: false`, `error: "setup_failed"` | It was created but **not started**: setup or writing the PRD did not finish, so it stays **pending**. Explain the setup problem as in the list above. | Yes — fix the cause, click **Retry setup**, then **Mark ready**. |
 | `start.ok: false`, any other `error` | It was created but **did not start**; quote `start.error` and `start.message`. `session.status` says whether it is still `pending` or was already marked `ready`. | Yes — once the cause in `message` is fixed, open it and click **Mark ready** (pending) or **Start build** (ready). Never send the create again: the session exists. |
 
@@ -356,7 +418,9 @@ started, queued or scheduled needs nothing from them in chief-web.
 
 Keep `session.id` from the response: it is what every call in
 [Managing a session you sent](#managing-a-session-you-sent) needs, including checking on the
-session later.
+session later. For a chain, report every session in order, and say that each pull request stays
+a draft until the one before it is merged, and that **Merge all in order** on chief-web's
+**Pull requests** page merges the whole chain.
 
 Finally remove the temporary directory (`rm -rf "$TMP"`).
 
@@ -387,7 +451,7 @@ Starting a session makes chief-web build it, so it follows the same rule as send
 - Setting a schedule on a `ready` session also makes it build at that time; treat a schedule
   for a session that is not yours the same way.
 
-Going back to planning and reading start nothing; do them when asked.
+Going back to planning, reading and setting the parent start nothing; do them when asked.
 
 ### Start
 
@@ -405,7 +469,7 @@ curl -sS -X POST "${CHIEF_WEB_URL%/}/api/agent/sessions/$SESSION_ID/start" \
 
 | Status | Body | Tell the operator |
 | --- | --- | --- |
-| 200 | `{ "session": { "id", "name", "status", "branch", "scheduledStartAt", "maxParallelStories" }, "outcome": "started" \| "queued" \| "scheduled", "queued", "queuePosition", "message", "url" }` | As in the `start` table of step 6: `started` — it is **building**; `queued` — it is ready and **waiting for a build slot**, number `queuePosition` (quote `message`; a Claude usage-limit hold also answers `queued`); `scheduled` — it is ready and **starts at** `session.scheduledStartAt` (in their local time too). Nothing to do in chief-web. Give the `url`. |
+| 200 | `{ "session": { "id", "name", "status", "branch", "scheduledStartAt", "maxParallelStories", "parentSessionId" }, "outcome": "started" \| "queued" \| "scheduled" \| "waiting_for_parent", "queued", "queuePosition", "message", "waitingForParent"?, "url" }` | As in the `start` table of step 6: `started` — it is **building**; `queued` — it is ready and **waiting for a build slot**, number `queuePosition` (quote `message`; a Claude usage-limit hold also answers `queued`); `scheduled` — it is ready and **starts at** `session.scheduledStartAt` (in their local time too); `waiting_for_parent` — it is ready and **starts by itself once** `waitingForParent.name` is built. Nothing to do in chief-web. Give the `url`. |
 | 400 `invalid_prd` | `{ "error", "message", "errors": [{ "line", "message" }] }` | The PRD in the session does not parse, so it **stays pending**. List the `errors`; the PRD is fixed in chief-web (or ask whether you should prepare a corrected PRD for them to paste in). |
 | 401 `unauthorized` | `{ "error", "message" }` | As in step 2. |
 | 404 `session_not_found` | `{ "error", "message" }` | No session has this id: it was deleted, or the id is wrong. Ask the operator for the session URL again. |
@@ -489,6 +553,33 @@ curl -sS -X POST "${CHIEF_WEB_URL%/}/api/agent/sessions/$SESSION_ID/back-to-plan
 | 429 `too_many_attempts` | `{ "error", "message" }` | As in step 2. |
 | 503 `sessions_unavailable`, other 5xx or no response | `{ "error", "message" }` | As in [Start](#start). |
 
+### Build after another session
+
+Makes the session build after another one of the same repository ("make it build after
+csv-export-1", "chain these"), or with `null` on its own again ("build it on its own"). A parent
+can be set until the session's build starts; removing it is allowed until its pull request is
+merged, and then releases a pull request that was held as a draft for the parent.
+
+```bash
+set -a; [ -f .env ] && . ./.env; set +a
+SESSION_ID='<session id>'   # the session that should wait
+PARENT_ID='<session id>'    # the session it builds after
+curl -sS -X PUT "${CHIEF_WEB_URL%/}/api/agent/sessions/$SESSION_ID/parent" \
+  -H "Authorization: Bearer $CHIEF_WEB_API_TOKEN" \
+  -H 'Content-Type: application/json' \
+  --data "$(jq -n --arg parent "$PARENT_ID" '{parentSessionId: $parent}')" \
+  -w '\nHTTP %{http_code}\n'
+```
+
+To build on its own again, send `--data '{"parentSessionId": null}'`.
+
+| Status | Body | Tell the operator |
+| --- | --- | --- |
+| 200 | `{ "session": { "id", "name", "status", "branch", "scheduledStartAt", "maxParallelStories", "parentSessionId" }, "url" }` | It now builds after that session (or on its own when `parentSessionId` is `null`). |
+| 400 `parent_session_not_found`, `invalid_parent_session` | `{ "error", "message" }` | Nothing changed: no such session, one of another repository, or a loop (it already builds after this one). Quote `message`. |
+| 401 / 404 / 429 / 503 | | As in [Start](#start). |
+| 409 `parent_session_locked` | `{ "error", "message" }` | Its build has started from its branch, so a new parent cannot be set (removing it still works), or its pull request is merged. |
+
 ### Read
 
 Shows where the session is: its status, its place in the build queue, its schedule and, once
@@ -505,7 +596,7 @@ curl -sS "${CHIEF_WEB_URL%/}/api/agent/sessions/$SESSION_ID" \
 
 | Status | Body | Tell the operator |
 | --- | --- | --- |
-| 200 | `{ "session": { "id", "name", "status", "branch", "setupError", "scheduledStartAt", "pullRequestUrl", "maxParallelStories", "queued", "queuePosition" }, "url" }` | Its `status` in words (`pending` — waiting to be started; `ready` — started, or starting at `scheduledStartAt`; `building` — building; `waiting` — held by Claude's usage limit; `deciding` — the build asks the operator a question in chief-web; then finished or failed). When `queued` is `true`, it is number `queuePosition` in the build queue. Quote `setupError` when set, and link `pullRequestUrl` once there is one. |
+| 200 | `{ "session": { "id", "name", "status", "branch", "setupError", "scheduledStartAt", "pullRequestUrl", "maxParallelStories", "queued", "queuePosition", "parent", "waitingForParent", "draftHeldForParent" }, "url" }` | Its `status` in words (`pending` — waiting to be started; `ready` — started, or starting at `scheduledStartAt`; `building` — building; `waiting` — held by Claude's usage limit; `deciding` — the build asks the operator a question in chief-web; then finished or failed). When `waitingForParent` is `true`, it waits for `parent.name` to be built; otherwise, when `queued` is `true`, it is number `queuePosition` in the build queue. When `draftHeldForParent` is `true`, its pull request stays a draft until `parent.name` is merged. Quote `setupError` when set, and link `pullRequestUrl` once there is one. |
 | 400 | | Not returned: this call takes no body or query. |
 | 401 `unauthorized` | `{ "error", "message" }` | As in step 2. |
 | 404 `session_not_found` | `{ "error", "message" }` | As in [Start](#start). |

@@ -853,8 +853,31 @@ export interface Session {
   failoverClaudeAccountId: string | null;
   /** How many of its stories run at once (async stories US-001), 1 to 10. */
   maxParallelStories: number;
+  /**
+   * The session this one builds after (docs/sessions.md#building-after-another-session),
+   * or null. It starts only once that one is built, branches off its branch,
+   * and keeps its pull request a draft until that one is merged.
+   */
+  parent: SessionLink | null;
+  /** The sessions that build after this one, oldest first. */
+  children: SessionLink[];
+  /** The branch the feature branch was put on top of when its first build started, or null. */
+  stackedOn: string | null;
+  /** True while a start waits for the parent to be built; it is queued meanwhile. */
+  waitingForParent: boolean;
+  /** True while the open pull request is kept a draft until the parent is merged. */
+  draftHeldForParent: boolean;
   createdAt: string;
   updatedAt: string;
+}
+
+/** Another session as a session links to it: its parent or one of its children. */
+export interface SessionLink {
+  id: string;
+  name: string;
+  status: SessionStatus;
+  featureBranch: string;
+  prUrl: string | null;
 }
 
 export type PrTargetBranch = 'develop' | 'main';
@@ -925,6 +948,8 @@ export interface SessionInput {
    * `MAX_PARALLEL_STORIES`; omit for the server default of 3.
    */
   maxParallelStories?: number;
+  /** The session of the same repository to build after; omit to build on its own. */
+  parentSessionId?: string | null;
 }
 
 /** Mirror the server's parallel-story bounds and default (db/sessions.ts). */
@@ -1356,6 +1381,18 @@ export async function setSessionMaxParallelStories(id: string, maxParallelStorie
 }
 
 /**
+ * Sets the session this one builds after, or with `null` lets it build on its
+ * own (docs/sessions.md#building-after-another-session). A new parent is
+ * refused (409) once the first build started; clearing is not.
+ */
+export async function setSessionParent(id: string, parentSessionId: string | null): Promise<Session> {
+  return api<Session>(`/api/sessions/${encodeURIComponent(id)}/parent`, {
+    method: 'PUT',
+    body: JSON.stringify({ parentSessionId }),
+  });
+}
+
+/**
  * Binds the session to a Claude account, or with `null` back to the default
  * account (multiple accounts US-012). Refused once no agent runs again.
  */
@@ -1409,6 +1446,11 @@ export interface Build {
   queued: boolean;
   /** Its 1-based place in that queue — shown as "Queued (#2)" — or null. */
   queuePosition: number | null;
+  /**
+   * The parent a queued session waits for (docs/sessions.md#building-after-another-session):
+   * it starts by itself once that one is built. Null when nothing holds it back.
+   */
+  waitingForParent: { id: string; name: string; status: SessionStatus } | null;
   /** Build slots in use right now, of every kind, across the server (US-006). */
   activeBuilds: number;
   /** The cap they are counted against, from the settings page. */
@@ -2402,6 +2444,75 @@ export async function startPrConflictFix(
     `/api/pull-requests/${encodeURIComponent(repositoryId)}/${String(number)}/conflict-fix`,
     { method: 'POST' },
   );
+}
+
+/* ------------------------------------------------------------------ stacks */
+
+/** How GitHub merges a pull request; mirrors the server's `MERGE_METHODS`. */
+export type MergeMethod = 'squash' | 'merge' | 'rebase';
+
+export const MERGE_METHOD_LABELS: Record<MergeMethod, string> = {
+  squash: 'Squash and merge',
+  merge: 'Create a merge commit',
+  rebase: 'Rebase and merge',
+};
+
+/** One session of a stack, in merge order. */
+export interface StackMember {
+  id: string;
+  name: string;
+  status: SessionStatus;
+  prUrl: string | null;
+  prNumber: number | null;
+  parentSessionId: string | null;
+  /** 0 for the first session, 1 for one that builds after it, … */
+  depth: number;
+}
+
+export type StackMergePhase = 'releasing' | 'waiting' | 'merging';
+
+/** Where a merge of a stack is, or how it ended. */
+export interface StackMerge {
+  id: string;
+  running: boolean;
+  method: MergeMethod;
+  current: { id: string; name: string; phase: StackMergePhase } | null;
+  merged: string[];
+  error: string | null;
+  waitingOn: string | null;
+  startedAt: string;
+  finishedAt: string | null;
+}
+
+/**
+ * Sessions built one after another (docs/sessions.md#merging-a-stack): the
+ * first one, and every session that builds after it, parents first.
+ */
+export interface Stack {
+  rootSessionId: string;
+  repositoryId: string;
+  sessions: StackMember[];
+  /** The last merge of this stack since the server started; null when there was none. */
+  merge: StackMerge | null;
+}
+
+/** Every stack with a pull request in it. Local data only: no GitHub call. */
+export async function fetchStacks(signal?: AbortSignal): Promise<Stack[]> {
+  const body = await api<{ stacks: Stack[] }>('/api/stacks', signal ? { signal } : {});
+  return body.stacks;
+}
+
+/** "Merge all in order": starts merging a stack in the background. */
+export async function startStackMerge(rootSessionId: string, method: MergeMethod): Promise<{ stack: Stack; merge: StackMerge }> {
+  return api<{ stack: Stack; merge: StackMerge }>(`/api/stacks/${encodeURIComponent(rootSessionId)}/merge`, {
+    method: 'POST',
+    body: JSON.stringify({ method }),
+  });
+}
+
+/** One stack merge, followed until it is over. */
+export async function fetchStackMerge(id: string): Promise<StackMerge> {
+  return api<StackMerge>(`/api/stack-merges/${encodeURIComponent(id)}`);
 }
 
 /* ------------------------------------------------------------------ sentry */

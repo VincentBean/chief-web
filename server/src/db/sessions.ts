@@ -269,6 +269,19 @@ export interface Session {
    * change during a build never stops an agent that is already running.
    */
   readonly maxParallelStories: number;
+  /**
+   * The session this one builds after (docs/sessions.md#building-after-another-session),
+   * or null. It starts only once that one is built, branches off its branch,
+   * and keeps its pull request a draft until that one is merged.
+   */
+  readonly parentSessionId: string | null;
+  /**
+   * The branch the feature branch was last put on top of: the parent's
+   * branch when the first build started, then the PR target once the parent
+   * was merged and the target merged in. Null until the first build of a
+   * session with a parent, and for every session without one.
+   */
+  readonly stackedOn: string | null;
   readonly createdAt: string;
   readonly updatedAt: string;
 }
@@ -298,6 +311,8 @@ export interface CreateSessionInput {
   readonly pendingPrd?: string | null;
   /** Defaults to {@link DEFAULT_PARALLEL_STORIES}. */
   readonly maxParallelStories?: number;
+  /** The session this one builds after; defaults to null. */
+  readonly parentSessionId?: string | null;
 }
 
 export interface UpdateSessionInput {
@@ -325,6 +340,8 @@ export interface UpdateSessionInput {
   readonly automaticClaudeAccountId?: string | null;
   readonly pendingPrd?: string | null;
   readonly maxParallelStories?: number;
+  readonly parentSessionId?: string | null;
+  readonly stackedOn?: string | null;
 }
 
 export interface ListSessionsFilter {
@@ -357,6 +374,8 @@ const COLUMNS: Record<keyof UpdateSessionInput, string> = {
   automaticClaudeAccountId: 'automatic_claude_account_id',
   pendingPrd: 'pending_prd',
   maxParallelStories: 'max_parallel_stories',
+  parentSessionId: 'parent_session_id',
+  stackedOn: 'stacked_on',
 };
 
 export function isValidSessionName(name: string): boolean {
@@ -445,6 +464,8 @@ export function mapSession(row: Row): Session {
     automaticClaudeAccountId: nullableText(row, 'automatic_claude_account_id'),
     pendingPrd: nullableText(row, 'pending_prd'),
     maxParallelStories: maxParallelStoriesOf(row),
+    parentSessionId: nullableText(row, 'parent_session_id'),
+    stackedOn: nullableText(row, 'stacked_on'),
     createdAt: text(row, 'created_at'),
     updatedAt: text(row, 'updated_at'),
   };
@@ -482,6 +503,8 @@ export function createSession(db: Database, input: CreateSessionInput): Session 
     automaticClaudeAccountId: null,
     pendingPrd: input.pendingPrd ?? null,
     maxParallelStories: input.maxParallelStories ?? DEFAULT_PARALLEL_STORIES,
+    parentSessionId: input.parentSessionId ?? null,
+    stackedOn: null,
     createdAt: now,
     updatedAt: now,
   };
@@ -491,8 +514,9 @@ export function createSession(db: Database, input: CreateSessionInput): Session 
        (id, repository_id, name, status, base_branch, feature_branch, pr_target_branch,
         scheduled_start_at, container_id, pr_url, last_error, failure_stage,
         waiting_until, code_review, open_pull_request, recurring_task_id, feedback,
-        effort, claude_account_id, pending_prd, max_parallel_stories, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        effort, claude_account_id, pending_prd, max_parallel_stories, parent_session_id,
+        created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     session.id,
     session.repositoryId,
@@ -515,6 +539,7 @@ export function createSession(db: Database, input: CreateSessionInput): Session 
     session.claudeAccountId,
     session.pendingPrd,
     session.maxParallelStories,
+    session.parentSessionId,
     session.createdAt,
     session.updatedAt,
   );
@@ -616,6 +641,29 @@ export function isScheduleMissed(
     session.scheduledStartAt !== null &&
     session.scheduledStartAt <= now
   );
+}
+
+/**
+ * The sessions that build after this one, oldest first
+ * (docs/sessions.md#building-after-another-session).
+ */
+export function listChildSessions(db: Database, parentSessionId: string): Session[] {
+  return db
+    .prepare('SELECT * FROM sessions WHERE parent_session_id = ? ORDER BY created_at ASC, id ASC')
+    .all(parentSessionId)
+    .map(mapSession);
+}
+
+/**
+ * Every session whose branch was put on top of another branch: a parent's,
+ * or the PR target once it caught up. The PR sync sweeps these for pull
+ * requests nothing holds as a draft any more.
+ */
+export function listStackedSessions(db: Database): Session[] {
+  return db
+    .prepare('SELECT * FROM sessions WHERE stacked_on IS NOT NULL ORDER BY created_at ASC, id ASC')
+    .all()
+    .map(mapSession);
 }
 
 export function countSessionsByStatus(db: Database, status: SessionStatus): number {

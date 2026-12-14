@@ -242,6 +242,83 @@ describe('PlaneSyncService (Plane B4)', () => {
     assert.equal(created.length, 2);
   });
 
+  describe('sub-items (docs/plane.md#sub-items)', () => {
+    const parent = (): PlaneWorkItem => ({
+      ...workItem(263, 'todo', 'Support requests'),
+      descriptionHtml: `<p>The whole support feature, in four parts.</p><image-component src="${ASSET}"></image-component>`,
+    });
+    const sub = (sequenceId: number, stateId = 'todo'): PlaneWorkItem => ({
+      ...workItem(sequenceId, stateId, `Support part ${String(sequenceId)}`),
+      parentId: 'wi-263',
+    });
+
+    it('skips the parent and chains its sub-items in number order', async () => {
+      setSetting(db, 'plane_picks_per_tick', '5');
+      plane.items = [sub(266), parent(), sub(265), sub(264)];
+
+      // One sub-item per tick: each waits until the one before it is a session.
+      await sync.tick();
+      assert.deepEqual(created.map((request) => request.name), ['leo-264-support-part-264']);
+      assert.equal(created[0]?.parentSessionId, undefined);
+
+      await sync.tick();
+      await sync.tick();
+      assert.deepEqual(created.map((request) => request.name), [
+        'leo-264-support-part-264',
+        'leo-265-support-part-265',
+        'leo-266-support-part-266',
+      ]);
+      await sync.tick();
+      assert.equal(created.length, 3, 'the parent itself is never picked up');
+
+      const issues = new Map(listPlaneIssues(db).map((issue) => [issue.ref, issue]));
+      assert.equal(created[1]?.parentSessionId, issues.get('LEO-264')?.sessionId);
+      assert.equal(created[2]?.parentSessionId, issues.get('LEO-265')?.sessionId);
+
+      const sessionId = issues.get('LEO-265')?.sessionId ?? '';
+      const brief = fs.readFileSync(
+        path.join(sessionRepoDir(config, sessionId), '.chief/prds/leo-265-support-part-265/brief/brief.md'),
+        'utf8',
+      );
+      assert.match(brief, /## Builds after LEO-264: Support part 264\n\nchief-web builds this story after LEO-264, as session leo-264-support-part-264/);
+      assert.match(brief, /`chief\/leo-264-support-part-264`/);
+      assert.match(brief, /## Part of LEO-263: Support requests/);
+      assert.match(brief, /- LEO-264: Support part 264\n- LEO-265: Support part 265 \(this story\)\n- LEO-266: Support part 266/);
+      assert.match(brief, /The whole support feature, in four parts\./);
+      assert.match(brief, /!\[parent description image 1\]\(images\/parent-description-01\.png\)/);
+      const comment = plane.comments.find((entry) => entry.itemId === 'wi-265')?.html ?? '';
+      assert.match(comment, /It builds after LEO-264, on top of its branch\./);
+    });
+
+    it('holds a sub-item back while an earlier one in the pick-up state failed to become a session', async () => {
+      setSetting(db, 'plane_picks_per_tick', '5');
+      plane.items = [parent(), sub(264), sub(265)];
+      setupFails = true;
+
+      await sync.tick();
+      assert.deepEqual(created.map((request) => request.name), ['leo-264-support-part-264']);
+
+      setupFails = false;
+      await sync.tick();
+      await sync.tick();
+      assert.deepEqual(created.map((request) => request.name), [
+        'leo-264-support-part-264',
+        'leo-264-support-part-264',
+        'leo-265-support-part-265',
+      ]);
+      assert.notEqual(created[2]?.parentSessionId, undefined);
+    });
+
+    it('builds after the nearest earlier sub-item chief-web has a session for, and ignores the others', async () => {
+      plane.items = [parent(), sub(264, 'backlog'), sub(265)];
+
+      await sync.tick();
+
+      assert.deepEqual(created.map((request) => request.name), ['leo-265-support-part-265']);
+      assert.equal(created[0]?.parentSessionId, undefined);
+    });
+  });
+
   it('only keeps Plane told while pick-up is switched off', async () => {
     setSetting(db, 'plane_enabled', '0');
     plane.items = [workItem(1, 'todo')];

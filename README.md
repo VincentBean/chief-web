@@ -43,6 +43,12 @@ background, instead of babysitting one terminal per feature.
   git worktree, merged back into the session branch as they finish — up to
   three at a time by default, configurable per session.
   [Parallel stories](docs/build-loop.md#parallel-stories)
+- **Builds work in order.** A session can build after another one: it starts
+  once that one is built, from its branch, and its pull request stays a draft,
+  showing only its own changes, until that one is merged. Plane sub-items chain
+  this way by themselves, `/send-to-chief` can send a chain, and **Merge all in
+  order** on the Pull requests page merges the whole stack.
+  [Building after another session](docs/sessions.md#building-after-another-session)
 - **Tries the change in the running app.** The last story of a PRD starts the
   app the way your README says, with a Docker daemon of its own, clicks through
   the change in a headless browser, fixes what it finds broken, and reports

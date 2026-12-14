@@ -25,6 +25,14 @@ export interface PullRequestBodyInput {
    * is exactly what it was before descriptions existed.
    */
   readonly description?: string | null;
+  /**
+   * The branch the pull request targets, when it is not the session's PR
+   * target: the parent's branch of a session built after another one
+   * (docs/sessions.md#building-after-another-session). Defaults to the target.
+   */
+  readonly base?: string;
+  /** That parent, while it holds this pull request a draft; null otherwise. */
+  readonly parent?: { readonly name: string; readonly prUrl: string | null } | null;
 }
 
 /**
@@ -41,12 +49,24 @@ export function pullRequestBody(input: PullRequestBodyInput): string {
   const done = stories.filter((story) => story.status === 'done');
   const outstanding = stories.filter((story) => story.status !== 'done');
   const description = (input.description ?? '').trim();
+  const base = input.base ?? session.prTargetBranch;
+  const parent = input.parent ?? null;
 
   const lines: string[] = [
     `Autonomous build of session **${session.name}**, ` +
-      `\`${session.featureBranch}\` → \`${session.prTargetBranch}\`.`,
+      `\`${session.featureBranch}\` → \`${base}\`.`,
     '',
   ];
+
+  if (parent !== null) {
+    const link = parent.prUrl === null ? `session **${parent.name}**` : `[session **${parent.name}**](${parent.prUrl})`;
+    lines.push(
+      `> Builds on ${link}: this pull request targets its branch \`${base}\`, so it shows only ` +
+        `the changes of this session. It stays a draft until that one is merged; chief-web then ` +
+        `merges \`${session.prTargetBranch}\` in, moves it to \`${session.prTargetBranch}\` and marks it ready.`,
+      '',
+    );
+  }
 
   if (description !== '') {
     lines.push('## What this does', '', description, '');

@@ -265,6 +265,83 @@ export async function createPullRequest(
   return created;
 }
 
+/** A pull request read by its number, with the branch it targets. */
+export interface PullRequestWithBase extends PullRequest {
+  /** The `base.ref`: the branch it would be merged into. Null when GitHub sent none. */
+  readonly baseRef: string | null;
+}
+
+/**
+ * `GET /repos/{slug}/pulls/{number}`: one pull request, read by the number a
+ * session stored, with its node id, draft flag and base branch. A stacked
+ * session (docs/sessions.md#building-after-another-session) reads it to undraft
+ * and retarget a pull request whose base has moved since it was opened, which
+ * a head → base lookup can no longer find.
+ */
+export async function fetchPullRequest(
+  token: string,
+  baseUrl: string,
+  slug: string,
+  number: number,
+): Promise<PullRequestWithBase> {
+  const response = await githubFetch(token, url(baseUrl, `/repos/${slug}/pulls/${String(number)}`), {
+    method: 'GET',
+  });
+  if (!response.ok) throw await failureOf(response);
+
+  const body: unknown = await response.json().catch(() => null);
+  const pullRequest = toPullRequest(body);
+  if (pullRequest === null) {
+    throw new GithubApiError('github_error', 'GitHub returned an unexpected pull request body.');
+  }
+  const base = (body as { base?: { ref?: unknown } }).base;
+  return { ...pullRequest, baseRef: typeof base?.ref === 'string' ? base.ref : null };
+}
+
+/**
+ * `PATCH /repos/{slug}/pulls/{number}` with a new base branch: how a stacked
+ * session's pull request moves from its parent's branch to the PR target once
+ * the parent is merged. Setting the base it already has is a no-op at GitHub.
+ */
+export async function updatePullRequestBase(
+  token: string,
+  baseUrl: string,
+  slug: string,
+  number: number,
+  base: string,
+): Promise<void> {
+  const response = await githubFetch(token, url(baseUrl, `/repos/${slug}/pulls/${String(number)}`), {
+    method: 'PATCH',
+    body: JSON.stringify({ base }),
+  });
+  if (!response.ok) throw await failureOf(response);
+}
+
+/** How GitHub merges a pull request: its three merge buttons. */
+export const MERGE_METHODS = ['squash', 'merge', 'rebase'] as const;
+export type MergeMethod = (typeof MERGE_METHODS)[number];
+
+/**
+ * `PUT /repos/{slug}/pulls/{number}/merge`: merges a pull request, only if its
+ * head is still `sha` — so a push that lands between the check and the merge
+ * is never merged unseen. GitHub answers 405 when it will not merge (checks,
+ * reviews, conflicts, a method the repository does not allow) and 409 when
+ * the head moved; both come back as a {@link GithubApiError} with the status.
+ */
+export async function mergePullRequest(
+  token: string,
+  baseUrl: string,
+  slug: string,
+  number: number,
+  input: { readonly method: MergeMethod; readonly sha: string },
+): Promise<void> {
+  const response = await githubFetch(token, url(baseUrl, `/repos/${slug}/pulls/${String(number)}/merge`), {
+    method: 'PUT',
+    body: JSON.stringify({ merge_method: input.method, sha: input.sha }),
+  });
+  if (!response.ok) throw await failureOf(response);
+}
+
 /** Joins a path onto the API base, tolerating a trailing slash on the base. */
 export function url(baseUrl: string, path: string): string {
   return `${baseUrl.replace(/\/+$/, '')}${path}`;

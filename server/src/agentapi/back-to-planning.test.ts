@@ -40,6 +40,7 @@ interface BackToPlanningBody {
     branch: string;
     scheduledStartAt: string | null;
     maxParallelStories: number;
+    parentSessionId: string | null;
   };
   url?: string;
   error?: string;
@@ -160,6 +161,7 @@ describe('POST /api/agent/sessions/:id/back-to-planning', () => {
       branch: session.featureBranch,
       scheduledStartAt: null,
       maxParallelStories: 3,
+      parentSessionId: null,
     });
     assert.deepEqual(Object.keys(body).sort(), ['session', 'url']);
     assert.match(body.url ?? '', new RegExp(`/sessions/${session.id}$`));

@@ -8,6 +8,7 @@ import { backToPlanningAgentSession } from './back-to-planning.js';
 import { matchRemote } from './match.js';
 import { requireAgentToken } from './middleware.js';
 import { type AgentSessionDeps, createAgentSession, readAgentSession, sessionUrl } from './sessions.js';
+import { parentAgentSession } from './parent.js';
 import { scheduleAgentSession } from './schedule.js';
 import { startAgentSession } from './start.js';
 
@@ -96,13 +97,14 @@ export function createAgentRouter(
             res.status(status).json({ error, message, ...(errors === undefined ? {} : { errors }) });
             return;
           }
-          const { session, outcome, queued, queuePosition, message } = result;
+          const { session, outcome, queued, queuePosition, message, waitingForParent } = result;
           res.json({
             session,
             outcome,
             queued,
             queuePosition,
             message,
+            ...(waitingForParent === undefined ? {} : { waitingForParent }),
             url: sessionUrl(deps.config, req, id),
           });
         })
@@ -117,6 +119,10 @@ export function createAgentRouter(
   // Undo a start before the build begins (extend-api US-004). It runs no
   // `claude`, so it is not behind the Claude guard either.
   router.post('/sessions/:id/back-to-planning', backToPlanningAgentSession(db, deps));
+
+  // Set or clear (`null`) the session this one builds after
+  // (docs/sessions.md#building-after-another-session). It starts nothing.
+  router.put('/sessions/:id/parent', parentAgentSession(db, deps));
 
   // Same body as the app's unknown-API fallback.
   router.use((_req, res) => {

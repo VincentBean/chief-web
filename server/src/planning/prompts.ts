@@ -60,6 +60,22 @@ export interface PlanningPromptInput {
    * "Test in a running app" in Settings. Absent means no.
    */
   readonly testStory?: boolean | undefined;
+  /**
+   * The unmerged session this one builds after
+   * (docs/sessions.md#building-after-another-session): its work is not in the
+   * code the planner reads, but it will be in the branch this one builds on.
+   */
+  readonly buildsAfter?: BuildsAfter | null | undefined;
+}
+
+/** The session a session builds after, as its planner is told about it. */
+export interface BuildsAfter {
+  readonly name: string;
+  readonly featureBranch: string;
+  /** The `# PRD:` title of its plan, when it has one that parses. */
+  readonly project: string | null;
+  /** Its stories as `US-001: Title`, when it has a plan that parses. */
+  readonly stories: readonly string[];
 }
 
 /** What a feedback session's context slot says instead of chief's default sentence. */
@@ -377,7 +393,32 @@ function planningContext(input: PlanningPromptInput): string {
   return [
     `You are planning the chief-web session "${input.sessionName}" in the repository ` +
       `"${input.repositoryName}". The work will be built on the branch ${input.featureBranch}.`,
+    ...buildsAfterLines(input.buildsAfter ?? null),
     '',
     supplied !== '' ? supplied : sessionFeedback(input) === null ? DEFAULT_CONTEXT : FEEDBACK_CONTEXT,
   ].join('\n');
+}
+
+/**
+ * What the planner is told about the session this one builds after: its build
+ * starts from that session's branch once that one is built, so that work is
+ * there by then, even though the code the planner reads does not have it yet.
+ */
+function buildsAfterLines(parent: BuildsAfter | null): string[] {
+  if (parent === null) return [];
+  const lines = [
+    '',
+    `This session builds after the chief-web session "${parent.name}". Its build starts once that ` +
+      `session is built, from that session's branch ${parent.featureBranch}, so everything that ` +
+      'session builds will be in the code by then, even though it is not in the code you read now. ' +
+      'Plan only what this session adds on top of it, and do not plan its work again.',
+  ];
+  if (parent.stories.length > 0) {
+    lines.push(
+      '',
+      `What "${parent.name}" builds${parent.project === null ? '' : ` (${parent.project})`}:`,
+      ...parent.stories.map((story) => `- ${story}`),
+    );
+  }
+  return lines;
 }

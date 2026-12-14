@@ -369,6 +369,37 @@ describe('POST /api/agent/sessions', () => {
     assert.equal(listSessions(db).length, 0);
   });
 
+  it('creates a session that builds after another one of the same repository', async () => {
+    const first = await create({ name: 'support-models' });
+    const second = await create({ name: 'support-board', parentSessionId: first.body.session.id, start: true });
+
+    assert.equal(second.status, 201);
+    assert.equal((second.body.session as { parentSessionId?: string | null }).parentSessionId, first.body.session.id);
+    assert.equal(getSession(db, second.body.session.id)?.parentSessionId, first.body.session.id);
+    // The parent is still pending, so the start waits for it.
+    assert.equal(second.body.start?.ok, true);
+    assert.equal(second.body.start?.outcome, 'waiting_for_parent');
+    assert.equal(getSession(db, second.body.session.id)?.status, 'ready');
+  });
+
+  it('refuses a parent that does not exist or is in another repository, and creates nothing', async () => {
+    const unknown = await create({ parentSessionId: 'no-such-session' });
+    assert.equal(unknown.status, 400);
+    assert.equal(unknown.body.error, 'parent_session_not_found');
+
+    const other = createRepository(db, { name: 'foreign', sshUrl: 'git@github.com:acme/foreign.git', githubSlug: 'acme/foreign' });
+    const elsewhere = createSession(db, { repositoryId: other.id, name: 'elsewhere', baseBranch: 'main', prTargetBranch: 'main' });
+    const foreign = await create({ parentSessionId: elsewhere.id });
+    assert.equal(foreign.status, 400);
+    assert.equal(foreign.body.error, 'invalid_parent_session');
+
+    const malformed = await create({ parentSessionId: 42 });
+    assert.equal(malformed.status, 400);
+    assert.equal(malformed.body.error, 'invalid_parent_session');
+    assert.deepEqual(listSessions(db).map((session) => session.name), ['elsewhere']);
+    deleteSession(db, elsewhere.id);
+  });
+
   it('applies the defaults from the repository', async () => {
     const { body } = await create();
 

@@ -44,6 +44,8 @@ import {
   setSessionEffort,
   setSessionMaxParallelStories,
   setSessionOpenPullRequest,
+  setSessionParent,
+  sessionPath,
   setSessionSchedule,
   startBuild,
   startPlanning,
@@ -303,6 +305,9 @@ export function Session() {
       const next = await startBuild(id);
       setBuild(next);
       applyStatus(next.status);
+      if (next.waitingForParent !== null) {
+        return `Waiting for ${next.waitingForParent.name} to be built. It starts by itself then, from that session's branch.`;
+      }
       return next.queued
         ? `Queued (#${String(next.queuePosition ?? 1)}): ${String(next.activeBuilds)} of ${String(next.maxConcurrentBuilds)} build slots are in use.`
         : `Build started: up to ${String(next.maxIterations)} iterations, one story at a time.`;
@@ -499,7 +504,11 @@ export function Session() {
             {session.name} <StatusBadge session={session} />
             <FeedbackBadge session={session} />
             <PlaneBadge session={session} />
-            {build.queued && <Badge tone="wait">queued #{build.queuePosition ?? 1}</Badge>}
+            {build.waitingForParent !== null ? (
+              <Badge tone="wait">after {build.waitingForParent.name}</Badge>
+            ) : (
+              build.queued && <Badge tone="wait">queued #{build.queuePosition ?? 1}</Badge>
+            )}
           </>
         }
         actions={actions}
@@ -622,7 +631,17 @@ export function Session() {
                   </div>
                 </div>
               )}
-              {build.queued && (
+              {build.waitingForParent !== null && (
+                <p className="muted">
+                  This session builds after{' '}
+                  <Link className="link" href={sessionPath(build.waitingForParent.id)}>
+                    {build.waitingForParent.name}
+                  </Link>
+                  , which is {build.waitingForParent.status}. It starts by itself once that one is built, from its branch;
+                  nothing has been spawned for it yet.
+                </p>
+              )}
+              {build.queued && build.waitingForParent === null && (
                 <p className="muted">
                   Every build slot is taken ({build.activeBuilds} of {build.maxConcurrentBuilds}), so this session is #{build.queuePosition ?? 1} in
                   the queue. It starts on its own when one frees; nothing has been spawned for it yet.
@@ -696,6 +715,8 @@ export function Session() {
           <EffortPanel session={session} onSaved={setSession} />
 
           <ParallelStoriesPanel session={session} onSaved={setSession} />
+
+          <ParentPanel session={session} onSaved={setSession} />
 
           <AccountPanel session={session} onSaved={setSession} />
         </SideColumn>
@@ -812,7 +833,11 @@ function Stages({ session, build, prd }: { readonly session: SessionData; readon
 
   const detail: Record<StageKey, string> = {
     plan: !prd.exists ? 'no PRD yet' : prd.parses ? `${String(prd.storyCount)} ${prd.storyCount === 1 ? 'story' : 'stories'}` : 'PRD does not parse',
-    ready: build.queued ? `queued #${String(build.queuePosition ?? 1)}` : session.scheduledStartAt !== null && status === 'ready' ? startsIn(session.scheduledStartAt) : '',
+    ready: build.waitingForParent !== null
+      ? `after ${build.waitingForParent.name}`
+      : build.queued
+        ? `queued #${String(build.queuePosition ?? 1)}`
+        : session.scheduledStartAt !== null && status === 'ready' ? startsIn(session.scheduledStartAt) : '',
     build:
       status === 'building'
         ? `story ${String(done + 1)} of ${String(build.stories.length)}`
@@ -2590,6 +2615,145 @@ function AccountPanel({
         </p>
       )}
       {error !== null && <Notice kind="error">{error}</Notice>}
+    </Panel>
+  );
+}
+
+/**
+ * "Builds after" (docs/sessions.md#building-after-another-session): the
+ * session this one builds after, and the ones that build after it. A parent
+ * can be chosen until the first build starts; it can be removed until the pull
+ * request is merged.
+ */
+function ParentPanel({
+  session,
+  onSaved,
+}: {
+  readonly session: SessionData;
+  readonly onSaved: (session: SessionData) => void;
+}) {
+  const toast = useToast();
+  const { sessions, refresh } = useAppData();
+  const [saving, setSaving] = useState(false);
+  const parent = session.parent;
+  const editable = session.stackedOn === null && (session.status === 'pending' || session.status === 'ready');
+  // Its own descendants cannot become its parent: that would be a loop.
+  const descendants = new Set<string>();
+  const collect = (id: string): void => {
+    for (const candidate of sessions ?? []) {
+      if (candidate.parent?.id === id && !descendants.has(candidate.id)) {
+        descendants.add(candidate.id);
+        collect(candidate.id);
+      }
+    }
+  };
+  collect(session.id);
+  const choices = (sessions ?? []).filter(
+    (candidate) =>
+      candidate.repositoryId === session.repositoryId &&
+      candidate.id !== session.id &&
+      candidate.status !== 'merged' &&
+      !descendants.has(candidate.id),
+  );
+
+  const save = (parentSessionId: string | null): void => {
+    setSaving(true);
+    setSessionParent(session.id, parentSessionId)
+      .then((next) => {
+        onSaved(next);
+        void refresh();
+        toast.ok(
+          next.parent === null
+            ? 'Saved: this session builds on its own.'
+            : `Saved: this session builds after ${next.parent.name}.`,
+        );
+      })
+      .catch((cause: unknown) => {
+        if (redirectIfUnauthorised(cause)) return;
+        toast.error(describeError(cause));
+      })
+      .finally(() => setSaving(false));
+  };
+
+  const state =
+    parent === null
+      ? null
+      : session.waitingForParent
+        ? `Starts by itself once ${parent.name} is built (it is ${parent.status} now), from its branch.`
+        : session.draftHeldForParent
+          ? `Its pull request targets ${parent.featureBranch} and stays a draft until ${parent.name} is merged. Then chief-web merges ${session.prTargetBranch} in, moves it to ${session.prTargetBranch} and marks it ready.`
+          : session.stackedOn === parent.featureBranch
+            ? `Built on top of ${parent.featureBranch}.`
+            : parent.status === 'merged'
+              ? `${parent.name} is merged, so this session starts from ${session.baseBranch}.`
+              : `Starts once ${parent.name} is built, from its branch. Its pull request stays a draft until that one is merged.`;
+
+  return (
+    <Panel
+      title="Builds after"
+      icon="git-branch"
+      meta={parent === null ? <Badge tone="neutral">on its own</Badge> : <StatusBadge session={parent} />}
+    >
+      {parent !== null && (
+        <p>
+          <Link className="link link--strong" href={sessionPath(parent.id)}>
+            {parent.name}
+          </Link>{' '}
+          <span className="muted mono">{parent.featureBranch}</span>
+        </p>
+      )}
+      {state !== null && <p className="field__hint">{state}</p>}
+      {editable ? (
+        <div className="field">
+          <label className="field__label" htmlFor="session-page-parent">
+            Session to build after
+          </label>
+          <select
+            id="session-page-parent"
+            className="field__input"
+            value={parent?.id ?? ''}
+            disabled={saving || sessions === null}
+            onChange={(event) => save(event.target.value === '' ? null : event.target.value)}
+          >
+            <option value="">Nothing: builds on its own</option>
+            {choices.map((candidate) => (
+              <option key={candidate.id} value={candidate.id}>
+                {candidate.name} · {candidate.status}
+              </option>
+            ))}
+          </select>
+          <p className="field__hint">Can be changed until the build starts.</p>
+        </div>
+      ) : (
+        parent !== null &&
+        session.status !== 'merged' && (
+          <button type="button" className="button button--small" disabled={saving} onClick={() => save(null)}>
+            {saving ? 'Removing…' : 'Build on its own'}
+          </button>
+        )
+      )}
+      {session.children.length > 0 && (
+        <>
+          <p className="field__label">Builds before</p>
+          <ul className="rows">
+            {session.children.map((child) => (
+              <li className="row" key={child.id}>
+                <Link className="link" href={sessionPath(child.id)}>
+                  {child.name}
+                </Link>{' '}
+                <StatusBadge session={child} />
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
+      {session.status !== 'merged' && (
+        <p>
+          <Link className="link" href={`/sessions/new?after=${encodeURIComponent(session.id)}`}>
+            New session after this one
+          </Link>
+        </p>
+      )}
     </Panel>
   );
 }

@@ -111,7 +111,7 @@ A session is in exactly one of seven states, and the badge on the
 | Status | What it means | What moves it on |
 | --- | --- | --- |
 | `pending` | Being set up, or being planned: there is no PRD chief-web can build yet | **Mark ready**, once `prd.md` parses — or a start through the [agent API](send-to-chief.md#post-apiagentsessionsidstart), which marks it ready and starts the build in one go |
-| `ready` | The PRD is parsed and the stories are in the database | **Start build** (or a start through the [agent API](send-to-chief.md#the-agent-api)), a [scheduled start](scheduling.md#scheduled-starts), or its turn in the [queue](scheduling.md#concurrency-and-the-build-queue) |
+| `ready` | The PRD is parsed and the stories are in the database | **Start build** (or a start through the [agent API](send-to-chief.md#the-agent-api)), a [scheduled start](scheduling.md#scheduled-starts), or its turn in the [queue](scheduling.md#concurrency-and-the-build-queue), which for a session that [builds after another one](#building-after-another-session) comes once that one is built |
 | `building` | The [build loop](build-loop.md) is running an agent on a story | The loop itself: completion, a failure, or **Stop build** |
 | `waiting` | Paused by Claude's [usage-limit hold](build-loop.md#the-usage-limit-hold); the container and the build slot are kept, and `waiting_until` says when it resumes | The scheduler when the hold expires or another account can take over ([failover](#claude-account)), **Resume now**, or **Stop build** |
 | `deciding` | The build agent asked you something it cannot decide itself and is waiting for the answer, holding its context, its container and its build slot ([Decisions](decisions.md)) | **Send decision**, the agent giving up on the wait, or **Stop build** |
@@ -203,6 +203,125 @@ or a question, is in [Parallel stories](build-loop.md#parallel-stories).
 Sessions created without a value — by a
 [recurring task](#sessions-a-recurring-task-started), a Sentry fix or a voice
 action — get the default of 3.
+
+## Building after another session
+
+A session can **build after** another session of the same repository: its
+**parent**. Use it when work has to land in order, each part on top of the one
+before: a chain of [Plane sub-items](plane.md#sub-items), or a feature sent
+from Claude Code as [several sessions](send-to-chief.md#sending-a-chain). A
+session with a parent:
+
+1. **Starts only once the parent is built.** "Built" means every story done and
+   the branch pushed: the parent is `reviewing`, `fixing`, `pr-open`, `merged`
+   or `finished`. Starting the child earlier (**Start build**, the
+   [agent API](send-to-chief.md#post-apiagentsessionsidstart), a scheduled
+   start) puts it on the [build queue](scheduling.md#concurrency-and-the-build-queue),
+   where it waits without holding a slot. The sessions behind it in the queue
+   are served meanwhile, and the next pump after the parent is built starts it.
+   The session page reads *after <parent>* instead of *queued #n*, and
+   **Leave queue** takes it off as usual.
+2. **Starts from the parent's branch.** Its own branch was cut from the base
+   branch at setup. When its first build starts, chief-web rebases it onto
+   `origin/<parent branch>`, before any story runs. Nothing has been pushed
+   from it yet, so this rewrites nothing anyone has seen. When git refuses (a
+   commit on the branch that does not apply on top of the parent's), the start
+   fails with git's message and the session stays `ready`. When the parent is
+   already merged, the branch is put on top of the fresh base branch instead.
+   Where it was put is stored as `stacked_on`, and from then on the session
+   never waits for its parent again: a retry or a resume carries on as usual.
+3. **Opens its pull request against the parent's branch, as a draft.** The pull
+   request then shows only this session's changes, and the
+   [description](pr-descriptions.md) is written from that same diff. The body
+   says which session it builds on. The [code review](code-review.md) runs as
+   usual, but the pull request **stays a draft until the parent is merged**,
+   and the session sits in `pr-open` meanwhile.
+4. **Is released once the parent is merged.** The pull request sync, which
+   asks GitHub about every open pull request every 15 minutes by default
+   (`PR_SYNC_INTERVAL_MS`, or the interval on the Settings page), notices the
+   merge and, on the same tick, releases every pull request that was held for
+   it:
+   1. the PR target is merged into the branch (a merge commit, never a
+      rebase or a force push), so the parent's work, squashed or not, drops
+      out of the diff. A conflict is aborted and left to the
+      [merge conflict fixer](merge-conflicts.md);
+   2. the branch is pushed;
+   3. the pull request is moved to the PR target (GitHub does this by itself
+      when the parent's branch is deleted on merge);
+   4. it is marked ready for review.
+
+   A release that fails (GitHub down, a rejected push) is written on the
+   session and tried again on the next sync. A parent merged before the child
+   opened its pull request is handled at delivery instead: the branch catches
+   up first, and the pull request is opened against the PR target.
+
+A chain can be longer than two: each session waits for the one before it, and
+each pull request is released when the one before it is merged. Several
+sessions can build after the same parent.
+
+**Planning knows about it.** The planning terminal and the
+[headless draft](#headless-drafts) of a session with an unmerged parent are told
+that the parent's work will be in the code by the time this one builds, with
+the parent's story titles when its PRD parses, so they plan only what this
+session adds.
+
+**Setting it.** The new-session form has a **Builds after** field listing the
+repository's sessions that are not merged; **New session after this one** on a
+session page opens the form with it filled in. The session page has a **Builds
+after** card: the parent, what it holds back right now, the sessions that build
+after this one, and a select to change the parent. Through the API it is
+`parentSessionId` on `POST /api/sessions` and
+[`POST /api/agent/sessions`](send-to-chief.md#post-apiagentsessions), and
+`PUT /api/sessions/<id>/parent` (or `/api/agent/sessions/<id>/parent`) with
+`{ "parentSessionId": "<id>" }`, or `null` to build on its own.
+
+- A parent must be a session of the **same repository**, and not one that
+  already builds after this session (`400 invalid_parent_session`; an unknown
+  id is `400 parent_session_not_found`).
+- A parent can be **set or changed** while the session is `pending` or `ready`
+  and its build has not started. After that it is `409
+  parent_session_locked`: the branch already sits on the old parent's.
+- It can be **removed** until the session is merged. The session then builds
+  on its own: a start no longer waits, and a pull request held as a draft is
+  moved to the PR target and marked ready on the next pull request sync, its
+  branch still carrying whatever of the parent's work it was built on.
+- **Deleting the parent** makes its children ordinary sessions in the same way.
+  A child still waiting to start then starts from its own base branch.
+
+### Merging a stack
+
+A session together with every session that builds after it, directly or
+further down, is a **stack**. The
+[Pull requests page](interface.md#pull-requests) shows each stack that has an
+open pull request as a card above the repository's pull requests: its sessions
+in merge order (parents first), their pull requests and states, and **Merge all
+in order**.
+
+The button asks for a merge method (squash, merge commit or rebase; the
+repository has to allow it) and then works through the stack in the
+background, one session at a time:
+
+1. the pull request is released as above, if it is still held: the PR target
+   merged in, the branch pushed, the pull request moved to the target and
+   marked ready;
+2. chief-web waits until GitHub says it can be merged, checks included,
+   looking every 15 seconds for up to 30 minutes;
+3. it merges it, at the head it checked, and marks the session `merged`, which
+   is what lets the next one go.
+
+It **stops at the first pull request that cannot be merged** and says why on
+the card: a conflict (the [conflict fixer](merge-conflicts.md) takes it; press
+the button again once it is resolved), a required approval, a method the
+repository does not allow, a session that is still being reviewed or has no
+pull request yet, or GitHub not being ready within the 30 minutes. Everything
+before it stays merged; nothing after it is touched. The job runs in the
+server's memory: a restart ends it, and pressing the button again starts at
+the first session that is not merged. The page follows a running merge and
+reloads the pull requests when it is over.
+
+The endpoints are `GET /api/stacks`, `POST /api/stacks/<first session id>/merge`
+with `{ "method": "squash" | "merge" | "rebase" }` (`202`, with the job), and
+`GET /api/stack-merges/<job id>`. The agent API never merges anything.
 
 ## Claude account
 

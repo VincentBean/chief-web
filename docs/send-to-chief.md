@@ -129,6 +129,22 @@ Under the hood this is one `POST /api/agent/sessions` with `"start": true`
 (see [the create endpoint](#post-apiagentsessions)). If setup fails, nothing
 starts and the session stays pending, exactly as without `start`.
 
+### Sending a chain
+
+When the work has to land in order, each part on top of the one before ("send
+this to chief in three parts, in order"), the skill sends **one session per
+part**, each [building after](sessions.md#building-after-another-session) the
+one before it. Each part has its own PRD and its own pull request. The skill
+shows the whole chain in one summary and asks once.
+
+It sends them one by one, each with the previous session's id as
+`parentSessionId`. A part starts only once the part before it is built, from
+that part's branch, and its pull request stays a draft, against that part's
+branch, until that part is merged. Asked to build the chain, the skill starts
+every part: the first builds, the rest answer `waiting_for_parent` and start by
+themselves. Merging is yours: **Merge all in order** on the
+[Pull requests page](sessions.md#merging-a-stack) merges the chain in order.
+
 ### Managing a session you sent
 
 After sending, you can keep steering the session from the same conversation:
@@ -144,6 +160,9 @@ After sending, you can keep steering the session from the same conversation:
   ([`POST …/back-to-planning`](#post-apiagentsessionsidback-to-planning)).
 - **"How is it doing?"** — reads its status, queue position and pull request
   link ([`GET …/sessions/:id`](#get-apiagentsessionsid)).
+- **"Make it build after csv-export-1"** / **"build it on its own"** — sets or
+  clears the session it builds after
+  ([`PUT …/parent`](#put-apiagentsessionsidparent)).
 
 The skill uses the session id from the response it got when it sent the
 session; if it no longer has it, it asks you for the session's URL, whose last
@@ -193,7 +212,7 @@ default base branch is `develop`, otherwise `main`.
 
 ## The agent API
 
-The skill talks to six endpoints under `/api/agent`. You can call them
+The skill talks to seven endpoints under `/api/agent`. You can call them
 yourself with any HTTP client:
 
 | Endpoint | What it does |
@@ -204,6 +223,7 @@ yourself with any HTTP client:
 | [`POST /api/agent/sessions/:id/start`](#post-apiagentsessionsidstart) | Marks a session ready and starts or queues its build. |
 | [`PUT /api/agent/sessions/:id/schedule`](#put-apiagentsessionsidschedule) | Sets, changes or clears the scheduled start. |
 | [`POST /api/agent/sessions/:id/back-to-planning`](#post-apiagentsessionsidback-to-planning) | Returns a ready session to pending and takes it off the build queue. |
+| [`PUT /api/agent/sessions/:id/parent`](#put-apiagentsessionsidparent) | Sets or clears the session it builds after. |
 
 Nothing under `/api/agent` stops a build, merges a pull request or changes a
 setting. Every request needs
@@ -295,6 +315,7 @@ curl -sS -X POST "$CHIEF_WEB_URL/api/agent/sessions" \
 | `openPullRequest` | no | Boolean, defaults to the repository's setting. |
 | `maxParallelStories` | no | Integer from 1 to 10, default `3`: how many of the session's stories may run at the same time. `1` builds the PRD one story after another. |
 | `start` | no | Boolean, default `false`. `true` starts the session once it is created, exactly as [`POST …/start`](#post-apiagentsessionsidstart) would. |
+| `parentSessionId` | no | The id of a session of the same repository to [build after](sessions.md#building-after-another-session): it starts once that one is built, from its branch, and its pull request stays a draft until that one is merged. `null` or absent builds on its own. |
 
 `201`:
 
@@ -306,7 +327,8 @@ curl -sS -X POST "$CHIEF_WEB_URL/api/agent/sessions" \
     "status": "pending",
     "branch": "chief/csv-export",
     "scheduledStartAt": null,
-    "maxParallelStories": 3
+    "maxParallelStories": 3,
+    "parentSessionId": null
   },
   "setup": { "ok": true, "message": "…" },
   "prdWritten": true,
@@ -340,9 +362,9 @@ it (`ready` or `building`):
 }
 ```
 
-`start.outcome` is `"started"`, `"queued"` (with `queuePosition`) or
-`"scheduled"`, with the same meaning as for
-[`POST …/start`](#post-apiagentsessionsidstart). When the session cannot be
+`start.outcome` is `"started"`, `"queued"` (with `queuePosition`),
+`"scheduled"` or `"waiting_for_parent"` (with `waitingForParent`), with the same
+meaning as for [`POST …/start`](#post-apiagentsessionsidstart). When the session cannot be
 started, the session is still created and the status is still `201`, but
 `start` is `{ "ok": false, "error", "message" }`:
 
@@ -362,6 +384,8 @@ session is `pending`.
 | 400 | `invalid_repository_id`, `invalid_session_name`, `invalid_base_branch`, `invalid_pr_target_branch`, `invalid_scheduled_start`, `invalid_code_review`, `invalid_open_pull_request`, `invalid_max_parallel_stories` | That field is missing or malformed; `message` says how. |
 | 400 | `invalid_start` | `start` is present but not a boolean (`"yes"` and `null` included). |
 | 400 | `invalid_prd` | `prd` is missing, empty or too long (`message`), or does not parse. A parse failure lists every problem with its 1-based line: `{ "error": "invalid_prd", "errors": [{ "line": 18, "message": "…" }] }`. |
+| 400 | `parent_session_not_found` | `parentSessionId` names no session. |
+| 400 | `invalid_parent_session` | `parentSessionId` is not a string, or names a session of another repository. |
 | 400 | `repository_key_missing` | The repository has no private key, so nothing can be cloned. |
 | 404 | `repository_not_found` | No repository with that id. |
 | 409 | `session_name_taken` | The repository already has a session with that name. |
@@ -394,7 +418,10 @@ curl -sS "$CHIEF_WEB_URL/api/agent/sessions/a83d…" \
     "pullRequestUrl": null,
     "maxParallelStories": 3,
     "queued": false,
-    "queuePosition": null
+    "queuePosition": null,
+    "parent": null,
+    "waitingForParent": false,
+    "draftHeldForParent": false
   },
   "url": "https://chief.example.com/sessions/a83d…"
 }
@@ -406,8 +433,13 @@ build or delivery failure — or `null`. `pullRequestUrl` is set once a pull
 request is open. `maxParallelStories` is how many of its stories may run at
 once. `queued` is `true` while a `ready` session waits on the
 [build queue](scheduling.md#concurrency-and-the-build-queue) for a slot, and
-`queuePosition` is then its 1-based place in it (`null` otherwise). Nothing
-else is returned: no PRD, logs, workspace paths or container ids.
+`queuePosition` is then its 1-based place in it (`null` otherwise). `parent`
+is the session it [builds after](sessions.md#building-after-another-session),
+as `{ "id", "name", "status" }`, or `null`; `waitingForParent` is `true` while a
+start waits for that session to be built (it is `queued` meanwhile), and
+`draftHeldForParent` while its pull request is kept a draft until that session
+is merged. Nothing else is returned: no PRD, logs, workspace paths or container
+ids.
 
 | Status | `error` | When |
 | --- | --- | --- |
@@ -454,6 +486,7 @@ curl -sS -X POST "$CHIEF_WEB_URL/api/agent/sessions/a83d…/start" \
 | `started` | `building` | The build loop is running. |
 | `queued` | `ready` | Every build slot is taken, or Claude is on a [usage-limit hold](build-loop.md#the-usage-limit-hold); `queuePosition` is its place in the queue and it starts on its own. A hold is reported this way — `200` with the hold in `message` — never as a `429`. |
 | `scheduled` | `ready` | It starts at `scheduledStartAt`. |
+| `waiting_for_parent` | `ready` | It [builds after](sessions.md#building-after-another-session) a session that is not built yet. It is on the queue (`queued`, `queuePosition`) and starts by itself once that one is built; `waitingForParent` is `{ "id", "name", "status" }` of that session. |
 
 | Status | `error` | When |
 | --- | --- | --- |
@@ -532,4 +565,37 @@ curl -sS -X POST "$CHIEF_WEB_URL/api/agent/sessions/a83d…/back-to-planning" \
 | --- | --- | --- |
 | 404 | `session_not_found` | No session with that id. |
 | 409 | `session_not_ready` | The session is not `ready`; `message` names its status. For `building`, `waiting` or `deciding` it adds that the build has begun and only **Stop build** in chief-web stops it — the agent API does not stop builds. |
+| 503 | `sessions_unavailable` | The server is still starting up; try again in a moment. |
+
+### `PUT /api/agent/sessions/:id/parent`
+
+Sets or clears the session this one
+[builds after](sessions.md#building-after-another-session), the same as the
+**Builds after** card on the session page. The body is
+`{ "parentSessionId": "<id>" }`, or `{ "parentSessionId": null }` to build on
+its own. It starts nothing, so it is not behind the Claude login check.
+
+```sh
+curl -sS -X PUT "$CHIEF_WEB_URL/api/agent/sessions/b91e…/parent" \
+  -H "Authorization: Bearer $CHIEF_WEB_API_TOKEN" \
+  -H 'Content-Type: application/json' \
+  --data '{ "parentSessionId": "a83d…" }'
+```
+
+`200`: the same `{ "session": { "id", "name", "status", "branch",
+"scheduledStartAt", "maxParallelStories", "parentSessionId" }, "url" }` as the
+schedule endpoint.
+
+A parent can be set while the session is `pending` or `ready` and its build has
+not started; removing it is allowed until its pull request is merged, and
+releases a pull request that was held as a draft for the parent on the next
+pull request sync.
+
+| Status | `error` | When |
+| --- | --- | --- |
+| 400 | `invalid_body` | The body is not a JSON object. |
+| 400 | `invalid_parent_session` | `parentSessionId` is missing, not a string or `null`, names a session of another repository, the session itself, or one that already builds after this one. |
+| 400 | `parent_session_not_found` | No session has that id. |
+| 404 | `session_not_found` | No session with the id in the path. |
+| 409 | `parent_session_locked` | Its build has started from its branch, so a new parent cannot be set (removing it still works), or its pull request is merged. |
 | 503 | `sessions_unavailable` | The server is still starting up; try again in a moment. |

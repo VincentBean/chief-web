@@ -253,6 +253,10 @@ function view(session: Session): SessionView {
     cloned: true,
     automaticClaudeAccount: session.claudeAccountId === null,
     effectiveClaudeAccountId: session.claudeAccountId,
+    parent: null,
+    children: [],
+    waitingForParent: false,
+    draftHeldForParent: false,
   };
 }
 

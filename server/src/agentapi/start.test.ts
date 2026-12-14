@@ -30,6 +30,7 @@ import {
   type SessionStatus,
   setSettingNumber,
   syncStories,
+  updateSession,
 } from '../db/index.js';
 import { UsageLimitHold } from '../limits/index.js';
 import { sessionRepoDir } from '../orchestrator/index.js';
@@ -58,6 +59,7 @@ interface StartBody {
     branch: string;
     scheduledStartAt: string | null;
     maxParallelStories: number;
+    parentSessionId: string | null;
   };
   outcome?: string;
   queued?: boolean;
@@ -203,6 +205,7 @@ describe('POST /api/agent/sessions/:id/start', () => {
       branch: session.featureBranch,
       scheduledStartAt: null,
       maxParallelStories: 3,
+      parentSessionId: null,
     });
     assert.match(body.url ?? '', new RegExp(`/sessions/${session.id}$`));
     assert.equal(getSession(db, session.id)?.status, 'building');
@@ -286,6 +289,60 @@ describe('POST /api/agent/sessions/:id/start', () => {
     assert.equal(body.error, 'session_not_startable');
     assert.match(body.message ?? '', /finished/);
     assert.equal(getSession(db, session.id)?.status, 'finished');
+  });
+
+  it('queues a session whose parent is not built yet and says what it waits for', async () => {
+    const parent = seed('support-models', 'ready');
+    const child = seed('support-board', 'pending');
+    updateSession(db, child.id, { parentSessionId: parent.id });
+
+    const { status, body } = await start(child.id);
+
+    assert.equal(status, 200);
+    assert.equal(body.outcome, 'waiting_for_parent');
+    assert.equal(body.queued, true);
+    assert.deepEqual((body as { waitingForParent?: unknown }).waitingForParent, {
+      id: parent.id,
+      name: 'support-models',
+      status: 'ready',
+    });
+    assert.equal(body.session?.parentSessionId, parent.id);
+    assert.match(body.message ?? '', /starts by itself once "support-models" is built/);
+    assert.equal(getSession(db, child.id)?.status, 'ready');
+  });
+
+  it('sets and clears the parent with PUT …/parent', async () => {
+    const parent = seed('support-models', 'ready');
+    const child = seed('support-board', 'pending');
+    const put = async (id: string, body: unknown): Promise<{ status: number; body: Record<string, unknown> }> => {
+      const response = await fetch(`${baseUrl}/api/agent/sessions/${id}/parent`, {
+        method: 'PUT',
+        headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      return { status: response.status, body: (await response.json()) as Record<string, unknown> };
+    };
+
+    const set = await put(child.id, { parentSessionId: parent.id });
+    assert.equal(set.status, 200);
+    assert.equal((set.body.session as { parentSessionId: string }).parentSessionId, parent.id);
+    assert.equal(getSession(db, child.id)?.parentSessionId, parent.id);
+
+    const loop = await put(parent.id, { parentSessionId: child.id });
+    assert.equal(loop.status, 400);
+    assert.equal(loop.body.error, 'invalid_parent_session');
+
+    const missing = await put(child.id, {});
+    assert.equal(missing.status, 400);
+
+    const cleared = await put(child.id, { parentSessionId: null });
+    assert.equal(cleared.status, 200);
+    assert.equal(getSession(db, child.id)?.parentSessionId, null);
+
+    updateSession(db, child.id, { stackedOn: 'chief/support-models' });
+    const locked = await put(child.id, { parentSessionId: parent.id });
+    assert.equal(locked.status, 409);
+    assert.equal(locked.body.error, 'parent_session_locked');
   });
 
   it('answers 404 for an unknown session', async () => {

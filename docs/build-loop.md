@@ -557,6 +557,12 @@ When the last story is done, `server/src/delivery/` takes over:
 4. The session becomes **finished**, the pull request URL is stored on the row,
    and the session page shows it as a link.
 
+**A session that [builds after another one](sessions.md#building-after-another-session)**
+opens its pull request against that session's branch instead of the PR target,
+and keeps it a draft until that session is merged; then the PR target is merged
+in, the pull request moves to the target and is marked ready. Its build started
+from that session's branch, after that session was built.
+
 **An existing pull request is adopted, never duplicated.** The open pull request
 for that head/base is looked up first, and GitHub's own 422 ("a pull request
 already exists") is handled the same way — look again, adopt what is there.

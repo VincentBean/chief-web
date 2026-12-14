@@ -92,6 +92,8 @@ import { createBrowserViewRoute } from './voice/browser-view.js';
 import { createStatsRouter } from './routes/stats.js';
 import { createTerminalsRouter } from './routes/terminals.js';
 import { createScheduler, type SessionScheduler } from './scheduler/index.js';
+import { createStackMergeService, createStackService } from './stack/index.js';
+import { createStacksRouter } from './routes/stacks.js';
 import {
   createSessionService,
   type SessionContainers,
@@ -401,6 +403,11 @@ export function createApp(
   // request is opened (US-003). Its own agent pass, and its own failure mode:
   // whatever it answers, the pull request is opened.
   const describer = createDescriptionService(config, db, orchestrator, exec, createAgentRunner(exec));
+  // Sessions built after another one (docs/sessions.md#building-after-another-session):
+  // their branch is put on top of the parent's when the build starts, and their
+  // draft pull request is released once the parent is merged. One instance is
+  // shared by the build launch, the delivery and the PR sync's sweep.
+  const stack = createStackService(config, db, orchestrator, exec);
   const delivery =
     deps.delivery ??
     createDeliveryService(
@@ -413,6 +420,7 @@ export function createApp(
       new DescriptionStep(describer, db),
       hold,
       events,
+      stack,
     );
   const buildLogs = deps.buildLogs ?? createBuildLogStore(config, db);
   // The operator's half of a build agent's `ask_operator` (decisions US-004).
@@ -439,6 +447,7 @@ export function createApp(
       events,
       decisions,
       testRuns,
+      stack,
     );
   // Recurring tasks (US-004): the scheduler's other due-query. It fires each
   // task into an ordinary session, which means it needs the session service —
@@ -459,7 +468,7 @@ export function createApp(
   // stack was down.
   // The orchestrator comes along so a merge can throw the session's container
   // away (US-005); merged work never needs one again.
-  const prSync = deps.prSync ?? createPrSync(config, db, orchestrator);
+  const prSync = deps.prSync ?? createPrSync(config, db, orchestrator, undefined, stack);
   prSync.start();
   // The merge conflict scan (US-003), started here for the same reason: a base
   // branch that moves overnight has to be noticed whether or not anyone opens
@@ -594,6 +603,10 @@ export function createApp(
       prConflicts,
     ),
   );
+  // "Merge all in order" for a stack of sessions built one after another
+  // (docs/sessions.md#merging-a-stack): it releases each pull request the
+  // stacked way, through the same stack service, and merges it.
+  api.use(createStacksRouter(createStackMergeService(config, db, stack)));
   // What the poller and the classifier above have made of every issue they
   // have seen (US-009). A read over the database, mounted here
   // rather than beside the settings router so it sits next to the pipeline it

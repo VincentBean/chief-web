@@ -10,6 +10,7 @@ import { sessionRepoDir, sessionWorkspaceDir } from '../orchestrator/index.js';
 import { prdPathFor, readPrdDocument } from '../prd/index.js';
 import type { SessionContainers, SessionExecutor } from '../sessions/index.js';
 import { getAgentTimeoutMs } from '../settings/index.js';
+import { pullRequestBase } from '../stack/rules.js';
 import { readBranchDiff } from './diff.js';
 import { cleanDescription, cleanTestInstructions } from './output.js';
 import {
@@ -126,7 +127,10 @@ export class DescriptionService {
       id: session.id,
       name: session.name,
       containerId,
-      targetBranch: session.prTargetBranch,
+      // The pull request's own base: a session built after another one is
+      // described against its parent's branch while that one is unmerged, so
+      // the description covers only what this session adds.
+      targetBranch: pullRequestBase(this.db, session),
       featureBranch: session.featureBranch,
       storyTitles: doneStoryTitles(stories),
       acceptanceCriteria: this.doneStoryCriteria(session, stories),

@@ -45,6 +45,7 @@ import {
   revisePrompt,
 } from './draft-prompts.js';
 import { MAX_CONTEXT_LENGTH } from './prompts.js';
+import { buildsAfterOf } from './parent.js';
 import { PlanningError, type VoiceAgentLock } from './service.js';
 
 /**
@@ -533,6 +534,7 @@ export class PlanningDraftService {
       feedback: session.feedback,
       briefPath: origin.briefPath,
       testStory: getTestInRunningApp(this.db),
+      buildsAfter: buildsAfterOf(this.config, this.db, session),
     };
   }
 

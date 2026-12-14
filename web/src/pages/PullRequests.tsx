@@ -3,6 +3,13 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   fetchPrReview,
   fetchPrRun,
+  fetchStackMerge,
+  fetchStacks,
+  MERGE_METHOD_LABELS,
+  type MergeMethod,
+  type Stack,
+  type StackMerge,
+  startStackMerge,
   fetchPullRequestFeedback,
   fetchPullRequests,
   type PrReview,
@@ -33,7 +40,7 @@ import { Icon } from '../Icon.tsx';
 import { Link } from '../router.tsx';
 import { since } from '../schedule.ts';
 import { useToast } from '../toast.tsx';
-import { Badge, EmptyState, Notice, PageHeader, Panel, Skeleton } from '../ui.tsx';
+import { Badge, EmptyState, Notice, PageHeader, Panel, Skeleton, StatusBadge } from '../ui.tsx';
 
 /**
  * Every open pull request on the configured repositories, and the review
@@ -73,6 +80,15 @@ export function PullRequests() {
   const [startingReview, setStartingReview] = useState(false);
   const [preparing, setPreparing] = useState<string | null>(null);
   const [fixing, setFixing] = useState<ReadonlySet<string>>(new Set());
+  /** Sessions built one after another (docs/sessions.md#merging-a-stack); local data, cheap to reload. */
+  const [stacks, setStacks] = useState<Stack[]>([]);
+  /** Stack merges seen on this page, by id: polled while they run. */
+  const [merges, setMerges] = useState<Record<string, StackMerge>>({});
+  const [confirmingStack, setConfirmingStack] = useState<Stack | null>(null);
+  const [mergeMethod, setMergeMethod] = useState<MergeMethod>('squash');
+  const [startingMerge, setStartingMerge] = useState(false);
+  /** Merges whose ending has been announced, so a late poll never says it twice. */
+  const announced = useRef(new Set<string>());
   const loadedAt = useRef(0);
   const feedbackRef = useRef(feedback);
   feedbackRef.current = feedback;
@@ -110,9 +126,70 @@ export function PullRequests() {
       .finally(() => setRefreshing(false));
   }, []);
 
+  const loadStacks = useCallback((): void => {
+    fetchStacks()
+      .then((value) => {
+        setStacks(value);
+        setMerges((current) => {
+          const next = { ...current };
+          for (const stack of value) if (stack.merge !== null && next[stack.merge.id] === undefined) next[stack.merge.id] = stack.merge;
+          return next;
+        });
+      })
+      .catch((error: unknown) => {
+        redirectIfUnauthorised(error);
+      });
+  }, []);
+
   useEffect(() => {
     load();
-  }, [load]);
+    loadStacks();
+  }, [load, loadStacks]);
+
+  // A running stack merge is followed until it is over; then the pull
+  // requests it merged are read from GitHub again.
+  const runningMerges = Object.values(merges).filter((merge) => merge.running).map((merge) => merge.id);
+  const runningKey = runningMerges.join(',');
+  useEffect(() => {
+    if (runningKey === '') return undefined;
+    const ids = runningKey.split(',');
+    const timer = window.setInterval(() => {
+      for (const id of ids) {
+        fetchStackMerge(id)
+          .then((merge) => {
+            setMerges((current) => ({ ...current, [id]: merge }));
+            loadStacks();
+            if (merge.running || announced.current.has(id)) return;
+            announced.current.add(id);
+            if (merge.error === null) toast.ok(`Merged ${merge.merged.join(', ')} in order.`);
+            else toast.error(merge.error);
+            load({ refresh: true });
+          })
+          .catch((error: unknown) => {
+            redirectIfUnauthorised(error);
+          });
+      }
+    }, RUN_POLL_MS);
+    return () => window.clearInterval(timer);
+  }, [runningKey, load, loadStacks, toast]);
+
+  const onMergeStack = (): void => {
+    const stack = confirmingStack;
+    if (stack === null) return;
+    setStartingMerge(true);
+    startStackMerge(stack.rootSessionId, mergeMethod)
+      .then((result) => {
+        setMerges((current) => ({ ...current, [result.merge.id]: result.merge }));
+        setStacks((current) => current.map((entry) => (entry.rootSessionId === stack.rootSessionId ? result.stack : entry)));
+        setConfirmingStack(null);
+        toast.info('Merging the stack in order. This page follows it.');
+      })
+      .catch((error: unknown) => {
+        if (redirectIfUnauthorised(error)) return;
+        toast.error(describeError(error));
+      })
+      .finally(() => setStartingMerge(false));
+  };
 
   useEffect(() => {
     const onVisible = (): void => {
@@ -377,6 +454,16 @@ export function PullRequests() {
               Could not read pull requests for <code className="mono">{group.githubSlug}</code>: {group.message ?? group.error}
             </Notice>
           )}
+          {stacks
+            .filter((stack) => stack.repositoryId === group.repositoryId)
+            .map((stack) => (
+              <StackCard
+                key={stack.rootSessionId}
+                stack={stack}
+                merge={stack.merge === null ? null : (merges[stack.merge.id] ?? stack.merge)}
+                onMerge={() => setConfirmingStack(stack)}
+              />
+            ))}
           {group.error === null && group.pullRequests.length === 0 && (
             <p className="muted">No open pull requests. Anything opened on GitHub appears here on the next refresh.</p>
           )}
@@ -433,6 +520,57 @@ export function PullRequests() {
       </ConfirmDialog>
 
       <ConfirmDialog
+        open={confirmingStack !== null}
+        title={
+          confirmingStack === null
+            ? ''
+            : `Merge ${String(openInStack(confirmingStack).length)} pull requests in order?`
+        }
+        confirmLabel="Merge all in order"
+        busyLabel="Starting…"
+        busy={startingMerge}
+        danger
+        onConfirm={onMergeStack}
+        onCancel={() => setConfirmingStack(null)}
+      >
+        <p>
+          chief-web merges them parents first:{' '}
+          {confirmingStack !== null &&
+            openInStack(confirmingStack).map((member, index) => (
+              <span key={member.id}>
+                {index > 0 && ' → '}
+                <strong>{member.name}</strong> #{member.prNumber}
+              </span>
+            ))}
+          . Before each one it merges the PR target into the branch, moves the pull request to it and marks it ready, so
+          each shows and merges only its own changes.
+        </p>
+        <p>
+          It waits for GitHub, checks included, up to 30 minutes per pull request, and stops at the first one GitHub will
+          not merge: a conflict, a missing approval, a pull request that is still being reviewed. Everything before it stays
+          merged. <strong>A merge cannot be undone.</strong>
+        </p>
+        <div className="field">
+          <label className="field__label" htmlFor="stack-merge-method">
+            Merge method
+          </label>
+          <select
+            id="stack-merge-method"
+            className="field__input"
+            value={mergeMethod}
+            onChange={(event) => setMergeMethod(event.target.value as MergeMethod)}
+          >
+            {(Object.keys(MERGE_METHOD_LABELS) as MergeMethod[]).map((method) => (
+              <option key={method} value={method}>
+                {MERGE_METHOD_LABELS[method]}
+              </option>
+            ))}
+          </select>
+          <p className="field__hint">Used for every pull request of the stack. The repository has to allow it.</p>
+        </div>
+      </ConfirmDialog>
+
+      <ConfirmDialog
         open={confirmingReview !== null}
         title={confirmingReview === null ? '' : `Review ${confirmingReview.group.githubSlug} #${String(confirmingReview.pull.number)}?`}
         confirmLabel="Start review"
@@ -455,6 +593,80 @@ export function PullRequests() {
         </p>
       </ConfirmDialog>
     </div>
+  );
+}
+
+/** The sessions of a stack that still have a pull request to merge, in order. */
+function openInStack(stack: Stack): Stack['sessions'] {
+  return stack.sessions.filter((member) => member.prNumber !== null && member.status !== 'merged');
+}
+
+const MERGE_PHASE_LABEL: Record<NonNullable<StackMerge['current']>['phase'], string> = {
+  releasing: 'getting it ready',
+  waiting: 'waiting for GitHub',
+  merging: 'merging',
+};
+
+/**
+ * A stack of sessions built one after another, parents first, and its
+ * "Merge all in order" (docs/sessions.md#merging-a-stack).
+ */
+function StackCard({
+  stack,
+  merge,
+  onMerge,
+}: {
+  readonly stack: Stack;
+  readonly merge: StackMerge | null;
+  readonly onMerge: () => void;
+}) {
+  const running = merge?.running === true;
+  const open = openInStack(stack);
+  return (
+    <section className="stack" aria-label={`Stack starting at ${stack.sessions[0]?.name ?? 'a session'}`}>
+      <div className="row__line">
+        <div className="row__main">
+          <span className="row__title">
+            <Icon name="git-branch" />
+            Stack of {stack.sessions.length} sessions
+          </span>
+          <span className="row__meta">Each builds on the one before it. Merged parents first.</span>
+        </div>
+        <div className="row__actions">
+          <button type="button" className="button button--small button--primary" disabled={running || open.length === 0} onClick={onMerge}>
+            {running ? 'Merging…' : 'Merge all in order'}
+          </button>
+        </div>
+      </div>
+      <ol className="stack__list">
+        {stack.sessions.map((member) => (
+          <li key={member.id} className="stack__item" data-depth={Math.min(member.depth, 4)}>
+            <Link className="link" href={sessionPath(member.id)}>
+              {member.name}
+            </Link>
+            {member.prUrl !== null && (
+              <a className="link mono" href={member.prUrl} target="_blank" rel="noreferrer">
+                #{member.prNumber}
+              </a>
+            )}
+            <StatusBadge session={member} />
+            {running && merge.current?.id === member.id && <Badge tone="active">{MERGE_PHASE_LABEL[merge.current.phase]}</Badge>}
+          </li>
+        ))}
+      </ol>
+      {merge !== null && running && merge.waitingOn !== null && (
+        <p className="row__meta">GitHub says: {merge.waitingOn}</p>
+      )}
+      {merge !== null && !running && merge.error !== null && (
+        <Notice kind="error">
+          {merge.merged.length > 0 ? `Merged ${merge.merged.join(', ')}, then stopped: ` : 'Nothing was merged: '}
+          {merge.error}
+        </Notice>
+      )}
+      {merge !== null && !running && merge.error === null && merge.merged.length > 0 && (
+        <Notice kind="ok">Merged {merge.merged.join(', ')} in order.</Notice>
+      )}
+    </section>
   );
 }
 

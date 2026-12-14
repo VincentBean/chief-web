@@ -94,6 +94,8 @@ import { describePlan, normalizePlan, parseDependencyAnswer, type RawPlan, seque
 import { agentPrompt, dependencyAnalysisPrompt } from './prompts.js';
 import type { AgentResult, AgentRunner, StoryWorkspaceRecovery } from './runner.js';
 import { RUNNER_WORKSPACE_DIR } from '../runner/index.js';
+import { awaitedParent } from '../stack/rules.js';
+import type { BuildStacking } from '../stack/service.js';
 import { type PreparedTestRun, TEST_STORY_MIN_TIMEOUT_MS, type TestRunHooks } from '../testrun/index.js';
 import type { VoiceEventSink } from '../voice/events.js';
 
@@ -154,6 +156,13 @@ export interface BuildView {
   readonly queued: boolean;
   /** Its 1-based place in the FIFO queue — the "#2" the UI shows — or null. */
   readonly queuePosition: number | null;
+  /**
+   * The session this one waits for before it may start
+   * (docs/sessions.md#building-after-another-session): its parent, while that
+   * one is not built yet. A start puts it on the queue, where it waits
+   * without holding a slot; `null` when nothing holds it back.
+   */
+  readonly waitingForParent: { readonly id: string; readonly name: string; readonly status: SessionStatus } | null;
   /** Build slots in use right now, of every kind, across the server (US-006). */
   readonly activeBuilds: number;
   /** The cap those builds are counted against (US-004). */
@@ -532,6 +541,12 @@ export interface QueuedStart {
   exists?(entry: BuildQueueEntry): boolean;
   /** True when this server is already running that work — skip, never start twice. */
   isRunning?(entry: BuildQueueEntry): boolean;
+  /**
+   * True while the entry may not start yet for a reason of its own: a session
+   * whose parent is not built (docs/sessions.md#building-after-another-session).
+   * It keeps its place, and the entries behind it are served meanwhile.
+   */
+  waiting?(entry: BuildQueueEntry): boolean;
   /** Starts the entry. It is already out of the queue by the time this runs. */
   start(entry: BuildQueueEntry): Promise<void>;
   /**
@@ -599,6 +614,12 @@ export class BuildService {
      * other story, without them.
      */
     private readonly testRuns: TestRunHooks | null = null,
+    /**
+     * Puts a session's branch on top of its parent's before its first story
+     * (docs/sessions.md#building-after-another-session). `null` launches every
+     * session on the branch its setup made, as before parents existed.
+     */
+    private readonly stacking: BuildStacking | null = null,
   ) {
     this.merger = new StoryMerger(config, db, runner);
     // Sessions are the one kind this service starts itself; reviews and
@@ -606,6 +627,10 @@ export class BuildService {
     this.registerStart('session', {
       exists: (entry) => getSession(this.db, entry.refId) !== null,
       isRunning: (entry) => this.runs.has(entry.refId),
+      waiting: (entry) => {
+        const session = getSession(this.db, entry.refId);
+        return session !== null && awaitedParent(this.db, session) !== null;
+      },
       accountId: (entry) => {
         const session = getSession(this.db, entry.refId);
         return session === null ? null : pinnedClaudeAccountId(this.db, session);
@@ -777,6 +802,14 @@ export class BuildService {
     if (this.runs.has(sessionId)) return this.toView(session);
 
     this.assertStartable(session);
+
+    // A session that builds after another one waits for that one to be built
+    // (docs/sessions.md#building-after-another-session). The queue is where it
+    // waits: it holds no slot there, keeps its place, and the pump starts it
+    // once its parent's branch is pushed — whether that is seconds or days
+    // away, and across restarts.
+    const parent = awaitedParent(this.db, session);
+    if (parent !== null) return this.toView(this.enqueueSession(session, undefined, parent));
 
     // Nothing may be launched while the hold is on (US-005): the limit is on
     // the account, so a fresh session would be refused within seconds and
@@ -1041,7 +1074,9 @@ export class BuildService {
       if (this.hold.allHeld()) return;
       if (this.freeSlots() <= 0) return;
 
-      const next = this.queue().find((entry) => !this.isBusy(entry) && !this.isHeld(entry));
+      const next = this.queue().find(
+        (entry) => !this.isBusy(entry) && !this.isHeld(entry) && !this.isWaiting(entry),
+      );
       if (next === undefined) return;
 
       const starter = this.starters.get(next.kind);
@@ -1097,6 +1132,11 @@ export class BuildService {
     return this.hold.waitingUntil(starter.accountId(entry)) !== null;
   }
 
+  /** True while the entry waits for something of its own, such as its parent. */
+  private isWaiting(entry: BuildQueueEntry): boolean {
+    return this.starters.get(entry.kind)?.waiting?.(entry) === true;
+  }
+
   /** True when the entry's work is already starting or running here. */
   private isBusy(entry: BuildQueueEntry): boolean {
     if (this.isStarting(entry.kind, entry.refId)) return true;
@@ -1145,7 +1185,7 @@ export class BuildService {
    * session *did* start, in the only sense the operator asked for, and a
    * timestamp left behind would fire it a second time.
    */
-  private enqueueSession(session: Session, note?: string): Session {
+  private enqueueSession(session: Session, note?: string, parent: Session | null = null): Session {
     const entry = this.enqueue('session', session.id);
     const queued =
       updateSession(this.db, session.id, {
@@ -1159,9 +1199,10 @@ export class BuildService {
         waitingUntil: null,
         ...(note === undefined ? {} : { lastError: note }),
       }) ?? session;
-    logger.info('build queued: the concurrency cap is reached', {
+    logger.info(parent === null ? 'build queued: the concurrency cap is reached' : 'build queued: it waits for its parent to be built', {
       session: session.id,
       name: session.name,
+      ...(parent === null ? {} : { parent: parent.id, parentName: parent.name, parentStatus: parent.status }),
       queuedAt: entry.queuedAt,
       position: buildQueuePosition(this.db, 'session', session.id),
       maxConcurrentBuilds: getMaxConcurrentSessions(this.db, this.config),
@@ -1189,6 +1230,22 @@ export class BuildService {
           'session_container_unavailable',
           `The session container could not be started: ${describe(cause)}`,
         );
+      }
+
+      // A session that builds after another one starts from that one's branch
+      // (docs/sessions.md#building-after-another-session). Done before it is
+      // `building`, so a branch git refuses to move is a failed start that
+      // leaves the session where it was, never a build on the wrong base.
+      if (this.stacking !== null) {
+        try {
+          session = await this.stacking.prepare(session, container.id);
+        } catch (cause) {
+          throw new BuildError(
+            409,
+            'stack_failed',
+            `"${session.name}" could not start from the branch of the session it builds after: ${describe(cause)}`,
+          );
+        }
       }
 
       const stories = listStories(this.db, session.id);
@@ -3165,6 +3222,7 @@ export class BuildService {
       startedAt: state?.startedAt ?? null,
       queued: getQueuedBuild(this.db, 'session', session.id) !== null,
       queuePosition: buildQueuePosition(this.db, 'session', session.id),
+      waitingForParent: waitingFor(awaitedParent(this.db, session)),
       activeBuilds: this.slotsInUse().length,
       maxConcurrentBuilds: getMaxConcurrentSessions(this.db, this.config),
       ...this.decisionViews(session),
@@ -3308,8 +3366,14 @@ export function createBuildService(
   events: VoiceEventSink | null = null,
   decisions: DecisionWatcher | null = null,
   testRuns: TestRunHooks | null = null,
+  stacking: BuildStacking | null = null,
 ): BuildService {
-  return new BuildService(config, db, containers, runner, completion, logs, hold, events, decisions, testRuns);
+  return new BuildService(config, db, containers, runner, completion, logs, hold, events, decisions, testRuns, stacking);
+}
+
+/** The parent a session waits for, as the build view shows it. */
+function waitingFor(parent: Session | null): BuildView['waitingForParent'] {
+  return parent === null ? null : { id: parent.id, name: parent.name, status: parent.status };
 }
 
 /**

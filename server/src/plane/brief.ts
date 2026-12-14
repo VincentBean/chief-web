@@ -31,6 +31,29 @@ export interface BriefInput {
   readonly item: PlaneWorkItem;
   readonly ref: string;
   readonly url: string;
+  /**
+   * The story this one is a sub-item of (docs/plane.md#sub-items): it gets no
+   * session of its own, so its description reaches the planner here, as
+   * context for the whole feature, with the list of its sub-items.
+   */
+  readonly parent?: BriefParent | null;
+  /** The sub-item this one builds after, on top of its session's branch. */
+  readonly after?: BriefAfter | null;
+}
+
+export interface BriefParent {
+  readonly item: PlaneWorkItem;
+  readonly ref: string;
+  readonly url: string;
+  /** Every sub-item of the parent, in build order (by number). */
+  readonly subItems: readonly { readonly ref: string; readonly title: string }[];
+}
+
+export interface BriefAfter {
+  readonly ref: string;
+  readonly title: string;
+  readonly sessionName: string;
+  readonly branch: string;
 }
 
 export interface BriefFile {
@@ -105,6 +128,39 @@ export async function buildBrief(client: BriefGateway, download: Downloader, inp
   lines.push(`- Plane: ${url}`);
 
   lines.push('', '## Description', '', (await embed(item.descriptionHtml, 'description')) || '(empty)');
+
+  const parent = input.parent ?? null;
+  const after = input.after ?? null;
+  if (after !== null) {
+    lines.push(
+      '',
+      `## Builds after ${after.ref}: ${oneLine(after.title)}`,
+      '',
+      `chief-web builds this story after ${after.ref}, as session ${after.sessionName}, and starts it from`,
+      `that session's branch \`${after.branch}\`. By the time this story is built, the work of`,
+      `${after.ref} is in the code. Plan only what this story adds on top of it, and do not plan`,
+      `${after.ref} again: assume what it builds is there, even though it is not in the code you`,
+      'read now.',
+    );
+  }
+  if (parent !== null) {
+    lines.push('', `## Part of ${parent.ref}: ${oneLine(parent.item.name)}`, '');
+    lines.push(
+      `This story is a sub-item of ${parent.ref} (${parent.url}). chief-web does not build`,
+      `${parent.ref} itself: its sub-items are built one after another, in this order, each on top of`,
+      'the one before it:',
+      '',
+    );
+    for (const sub of parent.subItems) {
+      lines.push(`- ${sub.ref}: ${oneLine(sub.title)}${sub.ref === ref ? ' (this story)' : ''}`);
+    }
+    lines.push(
+      '',
+      `Its description, for context on the whole feature. Plan only this story's part of it:`,
+      '',
+      (await embed(parent.item.descriptionHtml, 'parent-description')) || '(empty)',
+    );
+  }
 
   const links = await client.listLinks(project.id, item.id);
   if (links.length > 0) {

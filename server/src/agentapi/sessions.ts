@@ -6,6 +6,7 @@ import { buildQueuePosition, type Database, getQueuedBuild, getRepository, getSe
 import { parsePrd, prdParses } from '../prd/index.js';
 import { parseCreate, respondWithFailure } from '../routes/sessions.js';
 import type { SessionService } from '../sessions/index.js';
+import { awaitedParent, draftHeldFor, parentOf } from '../stack/rules.js';
 import { type AgentStartResult, startAgentSession } from './start.js';
 
 /** The longest PRD the agent API accepts, in characters. */
@@ -103,6 +104,7 @@ export function createAgentSession(db: Database, deps: AgentSessionDeps): Reques
         ...(parsed.maxParallelStories === undefined
           ? {}
           : { maxParallelStories: parsed.maxParallelStories }),
+        ...(parsed.parentSessionId === undefined ? {} : { parentSessionId: parsed.parentSessionId }),
         pendingPrd: prd,
       })
       .then(async ({ session, setup }) => {
@@ -118,6 +120,7 @@ export function createAgentSession(db: Database, deps: AgentSessionDeps): Reques
             branch: session.featureBranch,
             scheduledStartAt: session.scheduledStartAt,
             maxParallelStories: session.maxParallelStories,
+            parentSessionId: session.parent?.id ?? null,
           },
           setup: { ok: setup.ok, message: setup.message },
           prdWritten,
@@ -160,6 +163,7 @@ function startView(result: AgentStartResult): Record<string, unknown> {
         queued: result.queued,
         queuePosition: result.queuePosition,
         message: result.message,
+        ...(result.waitingForParent === undefined ? {} : { waitingForParent: result.waitingForParent }),
       }
     : { ok: false, error: result.error, message: result.message };
 }
@@ -179,6 +183,7 @@ export function readAgentSession(db: Database, deps: Pick<AgentSessionDeps, 'con
       res.status(404).json({ error: 'session_not_found', message: 'No such session.' });
       return;
     }
+    const parent = parentOf(db, session);
     res.json({
       session: {
         id: session.id,
@@ -191,6 +196,9 @@ export function readAgentSession(db: Database, deps: Pick<AgentSessionDeps, 'con
         maxParallelStories: session.maxParallelStories,
         queued: getQueuedBuild(db, 'session', session.id) !== null,
         queuePosition: buildQueuePosition(db, 'session', session.id),
+        parent: parent === null ? null : { id: parent.id, name: parent.name, status: parent.status },
+        waitingForParent: awaitedParent(db, session) !== null,
+        draftHeldForParent: session.prUrl !== null && draftHeldFor(db, session) !== null,
       },
       url: sessionUrl(deps.config, req, session.id),
     });

@@ -142,7 +142,12 @@ same picker as the new-session form, saving on change; while the session's own
 account is on hold and it runs elsewhere, the card reads *Running on <other>
 while <own> is on hold until <time>*. See
 [Claude account](sessions.md#claude-account). With more than one account, the
-sessions list shows each session's account under its name.
+sessions list shows each session's account under its name. A **Builds after**
+card names the session this one [builds after](sessions.md#building-after-another-session),
+what that holds back right now (the start, or the draft pull request), the
+sessions that build after this one, and **New session after this one**. Its
+select changes the parent until the build starts. The sessions list marks such
+a session *waits for <parent>* or *after <parent>*.
 
 A session whose build has stopped to ask something ([Decisions](decisions.md))
 shows a **Needs your decision** card above everything else: the question, what
@@ -202,6 +207,14 @@ buttons on the right:
 
 Badges on the row show the runs on it, including a conflict fix's live phase
 or how it ended.
+
+Above a repository's pull requests, each **stack** of sessions that build one
+after another has a card: the sessions in merge order, parents first, with
+their pull requests and states, and **Merge all in order**. It asks for the
+merge method, then merges the stack in the background, releasing each held
+draft before it merges it, and stops at the first pull request GitHub will not
+merge. The card shows which session it is on and what GitHub said while it
+waits. See [Merging a stack](sessions.md#merging-a-stack).
 
 ## Repositories
 

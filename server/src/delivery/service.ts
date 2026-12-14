@@ -30,6 +30,8 @@ import { UsageLimitHold } from '../limits/index.js';
 import type { ReviewTarget } from '../review/index.js';
 import type { SessionContainers, SessionExecutor } from '../sessions/index.js';
 import { getGithubToken, runningClaudeAccountId } from '../settings/index.js';
+import { draftHeldFor, needsCatchUp, pullRequestBase } from '../stack/rules.js';
+import type { DeliveryStacking } from '../stack/service.js';
 import { type CommitCount, countBranchCommits } from './commits.js';
 import type { DescriptionStep } from './description-step.js';
 import { pullRequestBody, pullRequestNumber, pullRequestTitle } from './pull-request.js';
@@ -210,6 +212,13 @@ export class DeliveryService implements BuildCompletion {
     private readonly hold: UsageLimitHold = new UsageLimitHold(db),
     /** Voice background events (voice US-015); `null` where nothing listens. */
     private readonly events: VoiceEventSink | null = null,
+    /**
+     * Catching a stacked branch up and releasing its pull request
+     * (docs/sessions.md#building-after-another-session), or `null` where
+     * nothing can: a pull request is then opened against the PR target and
+     * released as it always was, unless an unmerged parent holds it.
+     */
+    private readonly stacking: DeliveryStacking | null = null,
   ) {}
 
   /**
@@ -370,20 +379,43 @@ export class DeliveryService implements BuildCompletion {
       });
     }
 
+    // A session built after another one whose parent was merged before this
+    // pull request was opened catches up with the PR target first, so the
+    // pull request targets it and shows only this session's changes
+    // (docs/sessions.md#building-after-another-session). While the parent is
+    // unmerged, the pull request targets the parent's branch instead.
+    let current = getSession(this.db, session.id) ?? session;
+    if (this.stacking !== null && current.prUrl === null && needsCatchUp(this.db, current)) {
+      const caught = await this.stacking.catchUp(current);
+      if (!caught.ok) {
+        return this.failed(session, 'push_failed', { message: caught.message, stderr: '' });
+      }
+      current = getSession(this.db, session.id) ?? current;
+    }
+    const base = pullRequestBase(this.db, current);
+    const heldFor = draftHeldFor(this.db, current);
+
     // Everything the pull request needs is in place, so the description is
     // worth an agent run: the body is written once, here, and no later step
     // touches it. It never fails the delivery — `null` is the body chief-web
     // opened pull requests with before descriptions existed (US-003).
-    const description = this.description === null ? null : await this.description.run(session, stories);
+    const description = this.description === null ? null : await this.description.run(current, stories);
 
     let opened: OpenedPullRequest;
     try {
       opened = await this.pullRequests.open(token, {
         slug: repository.githubSlug,
         head: session.featureBranch,
-        base: session.prTargetBranch,
+        base,
         title: pullRequestTitle(session),
-        body: pullRequestBody({ session, stories, publicUrl: this.config.publicUrl, description }),
+        body: pullRequestBody({
+          session,
+          stories,
+          publicUrl: this.config.publicUrl,
+          description,
+          base,
+          parent: heldFor === null ? null : { name: heldFor.name, prUrl: heldFor.prUrl },
+        }),
       });
     } catch (cause) {
       const detail = cause instanceof GithubApiError ? cause.message : describe(cause);
@@ -398,7 +430,7 @@ export class DeliveryService implements BuildCompletion {
       name: session.name,
       repository: repository.githubSlug,
       head: session.featureBranch,
-      base: session.prTargetBranch,
+      base,
       number: opened.pullRequest.number,
       url: opened.pullRequest.url,
       draft: opened.pullRequest.draft,
@@ -444,7 +476,7 @@ export class DeliveryService implements BuildCompletion {
         // getting any more of chief-web's attention, so it is released before
         // the session is failed — a session nobody looks at again must never
         // leave a draft behind (US-006).
-        const stranded = await this.readyForReview(session, token, opened.pullRequest);
+        const stranded = await this.release(session, token, repository.githubSlug, opened.pullRequest);
         return this.failed(session, 'review_failed', {
           message: sentences(reviewed.message, stranded),
           stderr: '',
@@ -460,7 +492,7 @@ export class DeliveryService implements BuildCompletion {
       // The undraft comes first whether or not the run went well: a failed run
       // is still a pull request a human has to look at, and the failure below
       // is what makes that a retryable `feedback` stage (US-006).
-      const undrafted = await this.readyForReview(session, token, opened.pullRequest);
+      const undrafted = await this.release(session, token, repository.githubSlug, opened.pullRequest);
       if (undrafted !== null) {
         return this.failed(session, 'pull_request_failed', { message: undrafted, stderr: '' });
       }
@@ -474,19 +506,68 @@ export class DeliveryService implements BuildCompletion {
         session,
         opened.pullRequest.url,
         opened.adopted,
-        sentences(delivered, reviewed.message, fixed.message),
+        sentences(delivered, reviewed.message, fixed.message, this.heldLine(session)),
       );
     }
 
     // No review will run, so there is nothing to gate readiness on: the draft
     // is released straight away and the session ends exactly where it did
-    // before pull requests were opened as drafts (US-003).
-    const undrafted = await this.readyForReview(session, token, opened.pullRequest);
+    // before pull requests were opened as drafts (US-003) — unless it is
+    // stacked on a parent that is not merged yet, which holds it.
+    const undrafted = await this.release(session, token, repository.githubSlug, opened.pullRequest);
     if (undrafted !== null) {
       return this.failed(session, 'pull_request_failed', { message: undrafted, stderr: '' });
     }
 
-    return this.finish(session, opened.pullRequest.url, opened.adopted, delivered);
+    return this.finish(
+      session,
+      opened.pullRequest.url,
+      opened.adopted,
+      sentences(delivered, this.heldLine(session)),
+    );
+  }
+
+  /**
+   * Marks the pull request ready for review, unless an unmerged parent holds
+   * it a draft (docs/sessions.md#building-after-another-session). Answers
+   * `null` when it is ready or held, and the failure's message otherwise.
+   *
+   * A stacked pull request whose parent was merged while this delivery ran is
+   * released the stacked way: the branch catches up with the PR target, the
+   * pull request moves there, and then it is marked ready. Everything else is
+   * undrafted exactly as before stacking existed — by the pull request GitHub
+   * answered with when there is one, or looked up by branch when there is not.
+   */
+  private async release(
+    session: Session,
+    token: string,
+    slug: string,
+    pullRequest: PullRequest | null,
+  ): Promise<string | null> {
+    const current = getSession(this.db, session.id) ?? session;
+    const held = draftHeldFor(this.db, current);
+    if (held !== null) {
+      logger.info('pull request kept a draft until the session it builds after is merged', {
+        session: session.id,
+        name: session.name,
+        parent: held.id,
+        parentName: held.name,
+      });
+      return null;
+    }
+    if (this.stacking !== null && needsCatchUp(this.db, current)) {
+      return this.stacking.release(current);
+    }
+    if (pullRequest === null) return this.undraft(session, token, slug);
+    return this.readyForReview(session, token, pullRequest);
+  }
+
+  /** The sentence a delivery adds while an unmerged parent holds its draft; null otherwise. */
+  private heldLine(session: Session): string | null {
+    const held = draftHeldFor(this.db, getSession(this.db, session.id) ?? session);
+    return held === null
+      ? null
+      : `It stays a draft on "${held.featureBranch}" until "${held.name}" is merged; then it moves to "${session.prTargetBranch}" and is marked ready by itself.`;
   }
 
   /**
@@ -862,7 +943,7 @@ export class DeliveryService implements BuildCompletion {
     const reviewed = await this.review.run(session, token, target);
     if (!reviewed.ok) {
       if (reviewed.code === 'usage_limit') return this.held(session, null, reviewed.message);
-      const stranded = await this.undraft(session, token, repository.githubSlug);
+      const stranded = await this.release(session, token, repository.githubSlug, null);
       return this.failed(session, 'review_failed', {
         message: sentences(reviewed.message, stranded),
         stderr: '',
@@ -874,7 +955,7 @@ export class DeliveryService implements BuildCompletion {
     // (US-006). The one difference is where the node id comes from — this path
     // has a URL — so the pull request is looked up rather than remembered.
     const fixed = await this.awaitFeedbackRun(session, reviewed.solver);
-    const undrafted = await this.undraft(session, token, repository.githubSlug);
+    const undrafted = await this.release(session, token, repository.githubSlug, null);
     if (undrafted !== null) {
       return this.failed(session, 'pull_request_failed', { message: undrafted, stderr: '' });
     }
@@ -884,7 +965,12 @@ export class DeliveryService implements BuildCompletion {
         stderr: '',
       });
     }
-    return this.finish(session, prUrl, true, sentences(reviewed.message, fixed.message));
+    return this.finish(
+      session,
+      prUrl,
+      true,
+      sentences(reviewed.message, fixed.message, this.heldLine(session)),
+    );
   }
 
   /**
@@ -904,7 +990,7 @@ export class DeliveryService implements BuildCompletion {
       pullRequest = await this.pullRequests.find(token, {
         slug,
         head: session.featureBranch,
-        base: session.prTargetBranch,
+        base: pullRequestBase(this.db, getSession(this.db, session.id) ?? session),
       });
     } catch (cause) {
       const detail = cause instanceof GithubApiError ? cause.message : describe(cause);
@@ -1061,8 +1147,9 @@ export function createDeliveryService(
   description: DescriptionStep | null = null,
   hold: UsageLimitHold = new UsageLimitHold(db),
   events: VoiceEventSink | null = null,
+  stacking: DeliveryStacking | null = null,
 ): DeliveryService {
-  return new DeliveryService(config, db, containers, exec, pullRequests, review, description, hold, events);
+  return new DeliveryService(config, db, containers, exec, pullRequests, review, description, hold, events, stacking);
 }
 
 function describe(cause: unknown): string {

@@ -63,7 +63,7 @@ import {
   type PlanePickupConfig,
 } from '../settings/index.js';
 
-import { buildBrief, type BriefGateway, type Downloader } from './brief.js';
+import { type BriefAfter, buildBrief, type BriefGateway, type BriefParent, type Downloader } from './brief.js';
 import { escapeHtml, markdownToCommentHtml, paragraph } from './html.js';
 import {
   createPlaneClient,
@@ -414,19 +414,86 @@ export class PlaneSyncService {
     }
     const items = await client.listWorkItems(config.projectId);
     const tracked = new Map(listPlaneIssues(this.db).map((issue) => [issue.workItemId, issue]));
+    // A story with sub-items is the feature, not a piece of work: its
+    // sub-items are what get built, each with its text in the brief.
+    const parents = new Set(items.flatMap((item) => (item.parentId === null ? [] : [item.parentId])));
     const waiting = items
       .filter((item) => item.stateId === config.pickupStateId)
+      .filter((item) => !parents.has(item.id))
       .filter((item) => {
         const issue = tracked.get(item.id);
         // Tracked and never made into a session: retried until its attempts run out.
         return issue === undefined || (issue.sessionId === null && issue.sessionName === null && issue.attempts < MAX_PICKUP_ATTEMPTS);
       })
+      // Sub-items are picked up in number order, so each can build after the
+      // one before it: one waits while an earlier sibling in the pick-up
+      // state has not become a session yet.
+      .filter((item) => !this.earlierSiblingPending(item, items, tracked, config))
       .sort((a, b) => a.sequenceId - b.sequenceId)
       .slice(0, getPlanePicksPerTick(this.db));
     if (waiting.length === 0) return;
 
     const project = await client.getProject(config.projectId);
-    for (const item of waiting) await this.pickUpItem(client, config, project, item);
+    for (const item of waiting) await this.pickUpItem(client, config, project, item, items);
+  }
+
+  /**
+   * Whether a sub-item has an earlier sibling (same Plane parent, lower
+   * number) in the pick-up state that has not become a session yet. A
+   * sibling whose session was deleted does not hold it up; one that failed
+   * to become a session does, until it is retried or moved out of the
+   * pick-up state, so the order is never broken behind the operator's back.
+   */
+  private earlierSiblingPending(
+    item: PlaneWorkItem,
+    items: readonly PlaneWorkItem[],
+    tracked: ReadonlyMap<string, PlaneIssue>,
+    config: PlanePickupConfig,
+  ): boolean {
+    if (item.parentId === null) return false;
+    return items.some((sibling) => {
+      if (sibling.parentId !== item.parentId || sibling.sequenceId >= item.sequenceId) return false;
+      if (sibling.stateId !== config.pickupStateId) return false;
+      const issue = tracked.get(sibling.id);
+      return issue === undefined || (issue.sessionId === null && issue.sessionName === null);
+    });
+  }
+
+  /**
+   * The session a sub-item builds after: that of the nearest earlier sibling
+   * chief-web made a session for, whatever its state. Null for a story with
+   * no parent, and for the first sub-item chief-web picks up.
+   */
+  private previousSibling(item: PlaneWorkItem, items: readonly PlaneWorkItem[]): { issue: PlaneIssue; session: Session } | null {
+    if (item.parentId === null) return null;
+    const earlier = items
+      .filter((sibling) => sibling.parentId === item.parentId && sibling.sequenceId < item.sequenceId)
+      .sort((a, b) => b.sequenceId - a.sequenceId);
+    for (const sibling of earlier) {
+      const issue = findPlaneIssueByWorkItem(this.db, sibling.id);
+      if (issue === null || issue.sessionId === null) continue;
+      const session = getSession(this.db, issue.sessionId);
+      if (session !== null) return { issue, session };
+    }
+    return null;
+  }
+
+  /** The Plane parent of a sub-item, as its brief shows it; null for any other story. */
+  private briefParent(project: PlaneProject, item: PlaneWorkItem, items: readonly PlaneWorkItem[]): BriefParent | null {
+    if (item.parentId === null) return null;
+    const parent = items.find((candidate) => candidate.id === item.parentId);
+    if (parent === undefined) return null;
+    const ref = `${project.identifier || 'PLANE'}-${String(parent.sequenceId)}`;
+    const workspace = getPlaneWorkspaceSlug(this.db) ?? '';
+    return {
+      item: parent,
+      ref,
+      url: workItemWebUrl(getPlaneBaseUrl(this.db), workspace, ref),
+      subItems: items
+        .filter((sibling) => sibling.parentId === parent.id)
+        .sort((a, b) => a.sequenceId - b.sequenceId)
+        .map((sibling) => ({ ref: `${project.identifier || 'PLANE'}-${String(sibling.sequenceId)}`, title: sibling.name })),
+    };
   }
 
   private async pickUpItem(
@@ -434,6 +501,7 @@ export class PlaneSyncService {
     config: PlanePickupConfig,
     project: PlaneProject,
     item: PlaneWorkItem,
+    items: readonly PlaneWorkItem[] = [],
   ): Promise<void> {
     const ref = `${project.identifier || 'PLANE'}-${String(item.sequenceId)}`;
     const workspace = getPlaneWorkspaceSlug(this.db) ?? '';
@@ -447,10 +515,28 @@ export class PlaneSyncService {
     const repository = getRepository(this.db, config.repositoryId);
     if (repository === null) return;
     const name = this.sessionName(repository.id, ref, item.name);
+    // A sub-item builds after the one before it (docs/plane.md#sub-items).
+    const previous = this.previousSibling(item, items);
+    const after: BriefAfter | null =
+      previous === null
+        ? null
+        : {
+            ref: previous.issue.ref,
+            title: previous.issue.title,
+            sessionName: previous.session.name,
+            branch: previous.session.featureBranch,
+          };
 
     let brief: Awaited<ReturnType<typeof buildBrief>>;
     try {
-      brief = await buildBrief(client, this.download, { project, item, ref, url });
+      brief = await buildBrief(client, this.download, {
+        project,
+        item,
+        ref,
+        url,
+        parent: this.briefParent(project, item, items),
+        after,
+      });
     } catch (cause) {
       if (cause instanceof PlaneApiError && cause.code === 'plane_rate_limited') throw cause;
       this.attemptFailed(issue, `the story could not be read from Plane: ${describe(cause)}`);
@@ -464,6 +550,7 @@ export class PlaneSyncService {
         name,
         baseBranch: repository.defaultBaseBranch,
         prTargetBranch: prTargetBranchFor(repository.defaultBaseBranch),
+        ...(previous === null ? {} : { parentSessionId: previous.session.id }),
       });
     } catch (cause) {
       this.attemptFailed(issue, describe(cause));
@@ -487,15 +574,21 @@ export class PlaneSyncService {
     }
 
     updatePlaneIssue(this.db, issue.id, { sessionId, sessionName: setup.session.name, attempts: 0, lastError: null });
-    logger.info('a Plane story became a session', { ref, session: sessionId, name: setup.session.name });
+    logger.info('a Plane story became a session', {
+      ref,
+      session: sessionId,
+      name: setup.session.name,
+      ...(previous === null ? {} : { buildsAfter: previous.issue.ref, parentSession: previous.session.id }),
+    });
 
     if (await this.write(issue, 'move it to in progress', () => client.setState(config.projectId, item.id, config.inProgressStateId))) {
       updatePlaneIssue(this.db, issue.id, { inProgressSynced: true });
     }
     const link = this.config.publicUrl === '' ? null : `${this.config.publicUrl}/sessions/${sessionId}`;
+    const buildsAfter = previous === null ? '' : ` It builds after ${previous.issue.ref}, on top of its branch.`;
     const comment = link === null
-      ? paragraph(`chief-web picked this story up as session ${setup.session.name} and is drafting a plan.`)
-      : `<p>chief-web picked this story up and is drafting a plan: <a href="${escapeHtml(link)}">${escapeHtml(setup.session.name)}</a></p>`;
+      ? paragraph(`chief-web picked this story up as session ${setup.session.name} and is drafting a plan.${buildsAfter}`)
+      : `<p>chief-web picked this story up and is drafting a plan: <a href="${escapeHtml(link)}">${escapeHtml(setup.session.name)}</a>.${escapeHtml(buildsAfter)}</p>`;
     // Courtesy only: a lost hello is not worth a retry.
     await this.write(issue, 'comment on it', () => client.addComment(config.projectId, item.id, comment));
 
