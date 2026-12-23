@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { type ReactNode, useEffect, useRef, useState } from 'react';
 
 import {
   claudeAccountName,
@@ -12,6 +12,7 @@ import {
   SESSION_STATUSES,
   type SessionStatus,
 } from '../api.ts';
+import { TickAll, TickRow, useBulkRun, useSelection } from '../bulk.tsx';
 import { ConfirmDialog } from '../ConfirmDialog.tsx';
 import { describeError, isActive, isEnded, needsAttention, useAppData, useKeyChords } from '../data.tsx';
 import { Icon } from '../Icon.tsx';
@@ -33,6 +34,7 @@ import {
   StatusBadge,
   StatusDot,
 } from '../ui.tsx';
+import { SessionBulkBar } from './SessionBulkBar.tsx';
 
 type Filter = 'all' | 'active' | 'attention' | 'planning' | 'ready' | 'finished';
 
@@ -179,6 +181,9 @@ export function Sessions() {
         session.repositoryName.toLowerCase().includes(needle) ||
         session.featureBranch.toLowerCase().includes(needle)),
   );
+  // The rows on screen, so a filter or the search drops what it hides.
+  const selection = useSelection(visible.map((session) => session.id));
+  const bulk = useBulkRun(selection);
   const usable = (repositories ?? []).filter((repository) => repository.keyConfigured);
   const used = new Map<string, string>();
   for (const session of all) used.set(session.repositoryId, session.repositoryName);
@@ -313,39 +318,67 @@ export function Sessions() {
           </button>
         </EmptyState>
       ) : (
-        <div className="table-wrap table-wrap--cards panel">
-          <table className="table table--sessions table--cards">
-            <thead>
-              <tr>
-                <th className="table__status">
-                  <span className="visually-hidden">Status</span>
-                </th>
-                <th>Session</th>
-                <th>Stories</th>
-                <th>Branch</th>
-                <th>Updated</th>
-                <th className="table__actions">
-                  <span className="visually-hidden">Actions</span>
-                </th>
-              </tr>
-            </thead>
-            <tbody>
-              {visible.map((session) => (
-                <SessionRow
-                  key={session.id}
-                  session={session}
-                  busy={busyId === session.id}
-                  accountName={accountName(session)}
-                  onRetry={() => onRetry(session)}
-                  onRetrySetup={() => onRetrySetup(session)}
-                  onLeaveQueue={() => onLeaveQueue(session)}
-                  onDelete={() => setDeleting(session)}
-                />
-              ))}
-            </tbody>
-          </table>
-        </div>
+        <>
+          {/* The cards of a phone have no table header to tick them all from. */}
+          <div className="table-tick-all">
+            <TickAll selection={selection} label="Select all sessions shown" disabled={bulk.running} />
+          </div>
+          <div className="table-wrap table-wrap--cards panel">
+            <table className="table table--sessions table--cards">
+              <thead>
+                <tr>
+                  <th className="table__status">
+                    <span className="visually-hidden">Status</span>
+                  </th>
+                  <th>
+                    <div className="cell-tick">
+                      <TickAll selection={selection} label="Select all sessions shown" labelHidden disabled={bulk.running} />
+                      Session
+                    </div>
+                  </th>
+                  <th>Stories</th>
+                  <th>Branch</th>
+                  <th>Updated</th>
+                  <th className="table__actions">
+                    <span className="visually-hidden">Actions</span>
+                  </th>
+                </tr>
+              </thead>
+              <tbody>
+                {visible.map((session) => (
+                  <SessionRow
+                    key={session.id}
+                    session={session}
+                    busy={busyId === session.id}
+                    locked={bulk.running}
+                    tick={
+                      <TickRow
+                        selection={selection}
+                        id={session.id}
+                        label={`Select ${session.name}`}
+                        disabled={bulk.running}
+                      />
+                    }
+                    accountName={accountName(session)}
+                    onRetry={() => onRetry(session)}
+                    onRetrySetup={() => onRetrySetup(session)}
+                    onLeaveQueue={() => onLeaveQueue(session)}
+                    onDelete={() => setDeleting(session)}
+                  />
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </>
       )}
+
+      {/* Outside the table: what failed stays readable when the list is empty. */}
+      <SessionBulkBar
+        sessions={visible.filter((session) => selection.has(session.id))}
+        selection={selection}
+        bulk={bulk}
+        disabled={busyId !== null}
+      />
 
       <ConfirmDialog
         open={deleting !== null}
@@ -364,6 +397,8 @@ export function Sessions() {
 function SessionRow({
   session,
   busy,
+  locked,
+  tick,
   accountName,
   onRetry,
   onRetrySetup,
@@ -372,6 +407,10 @@ function SessionRow({
 }: {
   readonly session: Session;
   readonly busy: boolean;
+  /** A bulk run is going, so nothing on the row may be started beside it. */
+  readonly locked: boolean;
+  /** The checkbox that selects the row. */
+  readonly tick: ReactNode;
   /** The account the session runs on; null hides the line (one account only). */
   readonly accountName: string | null;
   readonly onRetry: () => void;
@@ -386,38 +425,41 @@ function SessionRow({
         <StatusDot status={session.status} />
       </td>
       <td className="table__cell--lead">
-        <div className="cell-stack">
-          <span className="cell-stack__title">
-            <Link className="link link--strong" href={sessionPath(session.id)}>
-              {session.name}
-            </Link>
-            <StatusBadge session={session} />
-            <FeedbackBadge session={session} />
-            <DraftBadge session={session} />
-            <PlaneBadge session={session} />
-            {session.waitingForParent && session.parent !== null ? (
-              <span className="badge badge--wait" title={`Starts once ${session.parent.name} is built`}>
-                waits for {session.parent.name}
-              </span>
-            ) : (
-              session.queuePosition !== null && <span className="badge badge--wait">queued #{session.queuePosition}</span>
-            )}
-            {session.parent !== null && !session.waitingForParent && session.status !== 'merged' && (
-              <span className="badge badge--neutral" title={session.draftHeldForParent ? `Draft until ${session.parent.name} is merged` : `Builds after ${session.parent.name}`}>
-                after {session.parent.name}
-              </span>
-            )}
-          </span>
-          {accountName !== null && <span className="cell-stack__meta">{accountName}</span>}
-          <span className="cell-stack__meta">
-            {session.repositoryName}
-            {note !== null && (
-              <>
-                {' · '}
-                <span className={session.status === 'failed' || session.scheduleMissed ? 'text-danger' : undefined}>{note}</span>
-              </>
-            )}
-          </span>
+        <div className="cell-tick">
+          {tick}
+          <div className="cell-stack">
+            <span className="cell-stack__title">
+              <Link className="link link--strong" href={sessionPath(session.id)}>
+                {session.name}
+              </Link>
+              <StatusBadge session={session} />
+              <FeedbackBadge session={session} />
+              <DraftBadge session={session} />
+              <PlaneBadge session={session} />
+              {session.waitingForParent && session.parent !== null ? (
+                <span className="badge badge--wait" title={`Starts once ${session.parent.name} is built`}>
+                  waits for {session.parent.name}
+                </span>
+              ) : (
+                session.queuePosition !== null && <span className="badge badge--wait">queued #{session.queuePosition}</span>
+              )}
+              {session.parent !== null && !session.waitingForParent && session.status !== 'merged' && (
+                <span className="badge badge--neutral" title={session.draftHeldForParent ? `Draft until ${session.parent.name} is merged` : `Builds after ${session.parent.name}`}>
+                  after {session.parent.name}
+                </span>
+              )}
+            </span>
+            {accountName !== null && <span className="cell-stack__meta">{accountName}</span>}
+            <span className="cell-stack__meta">
+              {session.repositoryName}
+              {note !== null && (
+                <>
+                  {' · '}
+                  <span className={session.status === 'failed' || session.scheduleMissed ? 'text-danger' : undefined}>{note}</span>
+                </>
+              )}
+            </span>
+          </div>
         </div>
       </td>
       <td className="table__progress" data-label="Stories">
@@ -452,19 +494,19 @@ function SessionRow({
             </a>
           )}
           {session.status === 'failed' && (
-            <button type="button" className="button button--small" onClick={onRetry} disabled={busy}>
+            <button type="button" className="button button--small" onClick={onRetry} disabled={busy || locked}>
               <Icon name="sync" />
               {busy ? 'Working…' : 'Retry'}
             </button>
           )}
           {session.status === 'pending' && !session.cloned && (
-            <button type="button" className="button button--small" onClick={onRetrySetup} disabled={busy}>
+            <button type="button" className="button button--small" onClick={onRetrySetup} disabled={busy || locked}>
               <Icon name="sync" />
               {busy ? 'Working…' : 'Retry setup'}
             </button>
           )}
           {session.queuePosition !== null && (
-            <button type="button" className="button button--small button--quiet" onClick={onLeaveQueue} disabled={busy}>
+            <button type="button" className="button button--small button--quiet" onClick={onLeaveQueue} disabled={busy || locked}>
               Leave queue
             </button>
           )}
@@ -476,7 +518,7 @@ function SessionRow({
             type="button"
             className="button button--small button--quiet button--danger button--icon"
             onClick={onDelete}
-            disabled={busy}
+            disabled={busy || locked}
             aria-label={`Delete ${session.name}`}
             title="Delete"
           >
