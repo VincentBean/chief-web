@@ -235,6 +235,26 @@ describe('merging a stack', () => {
     assert.match(job?.error ?? '', /"child" could not be made ready to merge: Pushing "chief\/child" failed\./);
   });
 
+  it('counts as running in its repository until its last session is merged', async () => {
+    const w = new World();
+    const parent = w.session('parent', 'pr-open');
+    const child = w.session('child', 'pr-open', parent);
+    w.github.states.set(2, { mergeable: 'unknown' });
+    assert.equal(w.service.running(w.repositoryId), false);
+
+    w.service.start(parent.id, 'squash');
+    while (w.status(parent) !== 'merged') await new Promise((resolve) => setTimeout(resolve, 1));
+    // One session is left, which is no stack any more.
+    assert.deepEqual(w.service.stacks(), []);
+    assert.equal(w.service.running(w.repositoryId), true);
+    assert.equal(w.service.running('another'), false);
+
+    w.github.states.delete(2);
+    await w.service.whenIdle(parent.id);
+    assert.equal(w.status(child), 'merged');
+    assert.equal(w.service.running(w.repositoryId), false);
+  });
+
   it('refuses a second merge of the same stack while one runs, and an unknown stack', () => {
     const w = new World();
     const parent = w.session('parent', 'pr-open');

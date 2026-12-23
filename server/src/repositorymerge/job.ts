@@ -79,6 +79,8 @@ export interface RepositoryMergeOptions {
   readonly pollMs?: number;
   /** How long GitHub, or a conflict fix that cannot start, is waited for. */
   readonly waitMs?: number;
+  /** Whether a stack merge is going in a repository; the two would merge the same pull requests. */
+  readonly stackMergeRunning?: (repositoryId: string) => boolean;
 }
 
 /** How one pull request's turn ended. */
@@ -105,6 +107,7 @@ export class RepositoryMergeJobs {
   private readonly jobs = new Map<string, Job>();
   private readonly pollMs: number;
   private readonly waitMs: number;
+  private readonly stackMergeRunning: (repositoryId: string) => boolean;
 
   constructor(
     private readonly db: Database,
@@ -117,6 +120,7 @@ export class RepositoryMergeJobs {
   ) {
     this.pollMs = options.pollMs ?? 15_000;
     this.waitMs = options.waitMs ?? 30 * 60_000;
+    this.stackMergeRunning = options.stackMergeRunning ?? (() => false);
   }
 
   /**
@@ -129,11 +133,10 @@ export class RepositoryMergeJobs {
     if (!(MERGE_METHODS as readonly string[]).includes(method)) {
       throw new RepositoryMergeError(400, 'invalid_merge_method', `The merge method must be one of: ${MERGE_METHODS.join(', ')}.`);
     }
+    this.refuseWhileMerging(repositoryId);
     const plan = await this.planner.plan(repositoryId);
-    // Asked after the plan: two starts can be reading GitHub at the same time.
-    if (this.jobs.get(repositoryId)?.view.running === true) {
-      throw new RepositoryMergeError(409, 'repository_merge_running', 'The pull requests of this repository are already being merged.');
-    }
+    // Again after the plan: another merge can start while GitHub is being read.
+    this.refuseWhileMerging(repositoryId);
     const confirmed = new Set(numbers);
     const entries = plan.merge.filter((entry) => confirmed.has(entry.number));
     if (entries.length === 0) {
@@ -179,6 +182,11 @@ export class RepositoryMergeJobs {
     return job.view;
   }
 
+  /** Whether a job is going in that repository, one that is stopping included. */
+  running(repositoryId: string): boolean {
+    return this.jobs.get(repositoryId)?.view.running === true;
+  }
+
   /** A repository's last job, running or finished; null when there was none since the server started. */
   latest(repositoryId: string): RepositoryMergeJobView | null {
     return this.jobs.get(repositoryId)?.view ?? null;
@@ -207,6 +215,19 @@ export class RepositoryMergeJobs {
   /** Resolves once that job is over; for tests. */
   whenIdle(id: string): Promise<void> {
     return this.byId(id)?.done ?? Promise.resolve();
+  }
+
+  private refuseWhileMerging(repositoryId: string): void {
+    if (this.running(repositoryId)) {
+      throw new RepositoryMergeError(409, 'repository_merge_running', 'The pull requests of this repository are already being merged.');
+    }
+    if (this.stackMergeRunning(repositoryId)) {
+      throw new RepositoryMergeError(
+        409,
+        'stack_merge_running',
+        'A stack of this repository is being merged. Start Merge all once that is over.',
+      );
+    }
   }
 
   private byId(id: string): Job | null {
