@@ -310,6 +310,22 @@ describe('repository merges api', () => {
     assert.deepEqual(github.merges, []);
   });
 
+  it('lists the last job of each repository without asking GitHub', async () => {
+    assert.deepEqual((await call('GET', '/api/repository-merges')).body, { merges: [] });
+    pull(1);
+    github.hold();
+    const { id } = await start([1]);
+    github.onList = () => Promise.reject(new Error('GitHub was asked for the pull requests.'));
+
+    const running = await call<{ merges: RepositoryMergeJobView[] }>('GET', '/api/repository-merges');
+    assert.equal(running.status, 200);
+    assert.deepEqual(running.body.merges.map((job) => [job.id, job.running]), [[id, true]]);
+
+    github.release();
+    const view = await finished(id);
+    assert.deepEqual((await call('GET', '/api/repository-merges')).body, { merges: [view] });
+  });
+
   it('answers 404 for a job it does not know', async () => {
     await refuses(call('GET', '/api/repository-merges/nope'), 404, 'repository_merge_not_found', /No Merge all/);
     await refuses(call('DELETE', '/api/repository-merges/nope'), 404, 'repository_merge_not_found', /No Merge all/);

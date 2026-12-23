@@ -2515,6 +2515,110 @@ export async function fetchStackMerge(id: string): Promise<StackMerge> {
   return api<StackMerge>(`/api/stack-merges/${encodeURIComponent(id)}`);
 }
 
+/* --------------------------------------------------------------- merge all */
+
+/** One pull request a Merge all would merge; mirrors the server's `PlannedPullRequest`. */
+export interface PlannedMerge {
+  number: number;
+  title: string;
+  url: string;
+  headBranch: string;
+  /** The branch it is merged into; a stacked one is moved there first. */
+  targetBranch: string;
+  sessionId: string | null;
+  /** The pull request earlier in the list that it builds on; null when there is none. */
+  parentNumber: number | null;
+}
+
+/** What "Merge all" on a repository would do right now. */
+export interface RepositoryMergePlan {
+  repositoryId: string;
+  /** True when GitHub has more open pull requests than were read. */
+  truncated: boolean;
+  /** In merge order. */
+  merge: PlannedMerge[];
+  leftOut: {
+    number: number;
+    title: string;
+    url: string;
+    reason: 'busy' | 'draft' | 'base' | 'parent';
+    /** The reason as a sentence to show. */
+    message: string;
+  }[];
+  /** Open pull requests on other branches or from a fork, which are never touched. */
+  others: number;
+}
+
+export type RepositoryMergePhase = 'preparing' | 'waiting' | 'fixing' | 'merging';
+
+export interface RepositoryMergeEntry {
+  number: number;
+  title: string;
+  url: string;
+}
+
+/** Where a Merge all is, or how it ended; mirrors the server's `RepositoryMergeJobView`. */
+export interface RepositoryMerge {
+  id: string;
+  repositoryId: string;
+  running: boolean;
+  /** True once Stop was pressed; it is over when `running` is false too. */
+  stopRequested: boolean;
+  method: MergeMethod;
+  current: (RepositoryMergeEntry & { phase: RepositoryMergePhase }) | null;
+  /** What GitHub or the conflict fixer last said about the current one. */
+  waitingOn: string | null;
+  merged: (RepositoryMergeEntry & {
+    conflictsFixed: boolean;
+    /** Somebody else merged it before chief-web could. */
+    elsewhere: boolean;
+  })[];
+  skipped: (RepositoryMergeEntry & { reason: string })[];
+  /** Still to come, in order; after a stop, what was not merged. */
+  remaining: RepositoryMergeEntry[];
+  startedAt: string;
+  finishedAt: string | null;
+}
+
+/** What a Merge all would merge and leave out. Reads GitHub on every call. */
+export async function fetchRepositoryMergePlan(
+  repositoryId: string,
+  signal?: AbortSignal,
+): Promise<{ plan: RepositoryMergePlan; job: RepositoryMerge | null }> {
+  return api<{ plan: RepositoryMergePlan; job: RepositoryMerge | null }>(
+    `/api/pull-requests/${encodeURIComponent(repositoryId)}/merge-all`,
+    signal ? { signal } : {},
+  );
+}
+
+/** Starts merging in the background. Only the pull requests in `numbers` are merged. */
+export async function startRepositoryMerge(
+  repositoryId: string,
+  method: MergeMethod,
+  numbers: readonly number[],
+): Promise<RepositoryMerge> {
+  return api<RepositoryMerge>(`/api/pull-requests/${encodeURIComponent(repositoryId)}/merge-all`, {
+    method: 'POST',
+    body: JSON.stringify({ method, numbers }),
+  });
+}
+
+/** The last Merge all of each repository since the server started. No GitHub call. */
+export async function fetchRepositoryMerges(): Promise<RepositoryMerge[]> {
+  const body = await api<{ merges: RepositoryMerge[] }>('/api/repository-merges');
+  return body.merges;
+}
+
+/** One Merge all, followed until it is over. */
+export async function fetchRepositoryMerge(id: string): Promise<RepositoryMerge> {
+  return api<RepositoryMerge>(`/api/repository-merges/${encodeURIComponent(id)}`);
+}
+
+/** Ends it before its next merge; the answer can still be `running`. */
+export async function stopRepositoryMerge(id: string): Promise<RepositoryMerge> {
+  return api<RepositoryMerge>(`/api/repository-merges/${encodeURIComponent(id)}`, { method: 'DELETE' });
+}
+
 /* ------------------------------------------------------------------ sentry */
 
 /** Mirrors the server's `SENTRY_ISSUE_STATUSES`. */
