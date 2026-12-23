@@ -165,8 +165,9 @@ export interface PullRequestMergeability {
   /**
    * `mergeable_state` verbatim — `dirty`, `clean`, `blocked`, `behind`,
    * `unknown`, … It is undocumented and open-ended, so it is carried as a
-   * string for logging and never branched on; {@link mergeable} is the
-   * decision. `unknown` when the body did not carry one.
+   * string and {@link mergeable} is the decision; only `draft` and
+   * `unstable` are read, as reasons to wait with a merge
+   * (merge-when-ready.ts). `unknown` when the body did not carry one.
    */
   readonly mergeableState: string;
   readonly headSha: string;

@@ -11,13 +11,13 @@ import {
 import { isValidGithubSlug } from '../lib/git-url.js';
 import {
   fetchPullRequestMergeability,
-  GithubApiError,
   MERGE_METHODS,
   type MergeMethod,
   mergePullRequest,
   type PullRequestMergeability,
 } from '../lib/github.js';
 import { logger } from '../lib/logger.js';
+import { type MergeGithub, mergeWhenReady } from '../lib/merge-when-ready.js';
 import { getGithubToken } from '../settings/index.js';
 import type { DeliveryStacking } from './service.js';
 
@@ -39,10 +39,7 @@ import type { DeliveryStacking } from './service.js';
  */
 
 /** The slice of the GitHub API a stack merge needs; tests pass a stub. */
-export interface StackMergeGithub {
-  mergeability(token: string, slug: string, number: number): Promise<PullRequestMergeability>;
-  merge(token: string, slug: string, number: number, method: MergeMethod, sha: string): Promise<void>;
-}
+export type StackMergeGithub = MergeGithub;
 
 export class GithubStackMerge implements StackMergeGithub {
   constructor(private readonly config: Pick<Config, 'githubApiUrl'>) {}
@@ -118,10 +115,6 @@ export interface StackMergeOptions {
 
 /** Statuses a stack member is never in: merged work is done. */
 const DONE: readonly SessionStatus[] = ['merged'];
-
-/** 405 answers that waiting will not change: the method, or a human review. */
-const NOT_WORTH_WAITING =
-  /not allowed on this repository|approving review|review is required|changes requested|not up to date/i;
 
 interface Job {
   view: StackMergeJobView;
@@ -257,7 +250,7 @@ export class StackMergeService {
       const released = await this.stacking.release(session);
       if (released !== null) return this.finish(rootId, `"${session.name}" could not be made ready to merge: ${released}`);
 
-      const failure = await this.mergeWhenReady(rootId, session, token, slug, number, method);
+      const failure = await this.mergeMember(rootId, session, token, slug, number, method);
       if (failure !== null) return this.finish(rootId, failure);
 
       updateSession(this.db, session.id, { status: 'merged', lastError: null });
@@ -268,13 +261,8 @@ export class StackMergeService {
     this.finish(rootId, null);
   }
 
-  /**
-   * Waits until GitHub will merge the pull request and merges it. Answers null
-   * once it is merged, and why not otherwise. A pull request GitHub cannot
-   * decide on yet, or whose checks are still running, is looked at again
-   * every `pollMs` for up to `waitMs`.
-   */
-  private async mergeWhenReady(
+  /** Merges one member once GitHub will. Answers null once it is merged, and why not otherwise. */
+  private async mergeMember(
     rootId: string,
     session: Session,
     token: string,
@@ -282,44 +270,32 @@ export class StackMergeService {
     number: number,
     method: MergeMethod,
   ): Promise<string | null> {
-    const deadline = Date.now() + this.waitMs;
-    let last = 'GitHub has not decided whether it can be merged yet.';
-    for (;;) {
-      let state: PullRequestMergeability;
-      try {
-        state = await this.github.mergeability(token, slug, number);
-      } catch (cause) {
-        return `#${String(number)} of "${session.name}" could not be read: ${describe(cause)}`;
-      }
-
-      if (state.mergeable === 'conflicted') {
+    const outcome = await mergeWhenReady(this.github, {
+      token,
+      slug,
+      number,
+      label: `#${String(number)} of "${session.name}"`,
+      baseBranch: session.prTargetBranch,
+      method,
+      pollMs: this.pollMs,
+      waitMs: this.waitMs,
+      onPhase: (progress) => {
+        this.update(rootId, {
+          current: { id: session.id, name: session.name, phase: progress.phase },
+          ...(progress.phase === 'waiting' ? { waitingOn: progress.waitingOn } : {}),
+        });
+      },
+    });
+    switch (outcome.kind) {
+      case 'merged':
+        return null;
+      case 'conflicted':
         return (
-          `#${String(number)} of "${session.name}" conflicts with "${state.baseRef}". chief-web's conflict fix ` +
+          `${outcome.message} chief-web's conflict fix ` +
           'takes it on its next scan (or press Fix conflicts); press Merge all again once it is resolved.'
         );
-      }
-      const settled = state.mergeable === 'clean' && state.baseRef === session.prTargetBranch && state.mergeableState !== 'draft';
-      if (settled) {
-        this.update(rootId, { current: { id: session.id, name: session.name, phase: 'merging' } });
-        try {
-          await this.github.merge(token, slug, number, method, state.headSha);
-          return null;
-        } catch (cause) {
-          const detail = describe(cause);
-          const status = cause instanceof GithubApiError ? cause.status : undefined;
-          if (status !== 405 && status !== 409) return `#${String(number)} of "${session.name}" could not be merged: ${detail}`;
-          if (NOT_WORTH_WAITING.test(detail)) return `GitHub will not merge #${String(number)} of "${session.name}": ${detail}`;
-          last = detail;
-        }
-      } else if (state.mergeable === 'clean') {
-        last = state.mergeableState === 'draft' ? 'It is still a draft on GitHub.' : `It still targets "${state.baseRef}".`;
-      }
-
-      if (Date.now() >= deadline) {
-        return `GitHub would not merge #${String(number)} of "${session.name}" within ${String(Math.round(this.waitMs / 60_000))} minutes: ${last}`;
-      }
-      this.update(rootId, { current: { id: session.id, name: session.name, phase: 'waiting' }, waitingOn: last });
-      await pause(this.pollMs);
+      default:
+        return outcome.message;
     }
   }
 
@@ -393,10 +369,6 @@ function pullRequestNumber(prUrl: string | null): number | null {
 
 function describe(cause: unknown): string {
   return cause instanceof Error ? cause.message : String(cause);
-}
-
-function pause(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 export function createStackMergeService(
