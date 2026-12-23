@@ -1,5 +1,6 @@
 import type { PrConflictFixFailureStage } from '../db/index.js';
-import type { ConflictFixLookup } from './fix.js';
+import { pause } from '../lib/pause.js';
+import type { ConflictFixLookup, ConflictFixPhase, PrConflictFixView } from './fix.js';
 import type { ConflictScan } from './service.js';
 
 /**
@@ -37,7 +38,9 @@ export type ConflictFixResult =
   /** `fixNow` would not start one, for a reason waiting does not change. */
   | { readonly outcome: 'refused'; readonly code: string; readonly message: string }
   /** `fixNow` kept refusing for a passing reason until the wait was over. */
-  | { readonly outcome: 'timed-out'; readonly code: string; readonly message: string };
+  | { readonly outcome: 'timed-out'; readonly code: string; readonly message: string }
+  /** `signal` or `keepWaiting` ended the wait. A fix that was running goes on by itself. */
+  | { readonly outcome: 'stopped'; readonly message: string };
 
 export interface ConflictFixWaitOptions {
   /** How long to wait between looks at the fix, and between tries to start it. */
@@ -47,7 +50,22 @@ export interface ConflictFixWaitOptions {
    * as it takes: its attempts and the agent timeout already bound it.
    */
   readonly waitMs?: number;
+  /** Aborting it ends the wait at once: no new fix is started, a running one is left alone. */
+  readonly signal?: AbortSignal;
+  /** Asked after every pause; answering false ends the wait the same way. */
+  readonly keepWaiting?: () => Promise<boolean>;
+  /** Hears what the fix is doing, or why it could not start yet, as a sentence to show. */
+  readonly onProgress?: (message: string) => void;
 }
+
+const PHASES: Readonly<Record<ConflictFixPhase, string>> = {
+  starting: 'starting the container',
+  'checking-out': 'checking out the branch',
+  merging: 'merging the target branch in',
+  resolving: 'Claude Code is resolving the conflicts',
+  verifying: 'verifying the resolution',
+  pushing: 'pushing the resolution',
+};
 
 /** Refusals that pass by themselves. */
 const WORTH_WAITING: ReadonlySet<string> = new Set([
@@ -69,9 +87,10 @@ export async function fixConflictsAndWait(
   const deadline = Date.now() + waitMs;
 
   for (;;) {
+    if (options.signal?.aborted === true) return stopped(prNumber);
     const started = await scan.fixNow(repositoryId, prNumber);
     if (started.ok || started.code === 'fix_already_active') {
-      return follow(fixes, repositoryId, prNumber, pollMs);
+      return follow(fixes, repositoryId, prNumber, pollMs, options);
     }
     if (started.code === 'no_conflicts') {
       return { outcome: 'resolved', fixed: false, mergeSha: null, message: started.reason };
@@ -88,8 +107,20 @@ export async function fixConflictsAndWait(
           `${String(Math.round(waitMs / 60_000))} minutes: ${started.reason}`,
       };
     }
-    await pause(pollMs);
+    options.onProgress?.(started.reason);
+    if (!(await waited(pollMs, options))) return stopped(prNumber);
   }
+}
+
+/** Pauses, and answers whether to go on waiting. */
+async function waited(pollMs: number, options: ConflictFixWaitOptions): Promise<boolean> {
+  await pause(pollMs, options.signal);
+  if (options.signal?.aborted === true) return false;
+  return (await options.keepWaiting?.()) ?? true;
+}
+
+function stopped(prNumber: number): ConflictFixResult {
+  return { outcome: 'stopped', message: `The conflict fix of #${String(prNumber)} is no longer waited for.` };
 }
 
 async function follow(
@@ -97,13 +128,15 @@ async function follow(
   repositoryId: string,
   prNumber: number,
   pollMs: number,
+  options: ConflictFixWaitOptions,
 ): Promise<ConflictFixResult> {
   const number = `#${String(prNumber)}`;
   let fix = fixes.find(repositoryId, prNumber);
   // `running` rather than `status`: it stays true until the fixer has let go of
   // the pull request, and a `running` row nobody drives would never end.
   while (fix?.running === true) {
-    await pause(pollMs);
+    options.onProgress?.(progressOf(fix));
+    if (!(await waited(pollMs, options))) return stopped(prNumber);
     fix = fixes.find(repositoryId, prNumber);
   }
 
@@ -134,6 +167,7 @@ async function follow(
   };
 }
 
-function pause(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+function progressOf(fix: PrConflictFixView): string {
+  const phase = fix.phase === null ? 'running' : PHASES[fix.phase];
+  return `Conflict fix, attempt ${String(fix.attempts)}: ${phase}.`;
 }

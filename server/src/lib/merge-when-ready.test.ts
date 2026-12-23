@@ -24,6 +24,7 @@ class FakeGithub implements MergeGithub {
     if (state instanceof Error) return Promise.reject(state);
     return Promise.resolve({
       number,
+      state: 'open',
       mergeable: 'clean',
       mergeableState: 'clean',
       headSha: 'head',
@@ -149,6 +150,50 @@ describe('merging a pull request once GitHub will', () => {
     const { outcome } = await run(github);
 
     assert.deepEqual(outcome, { kind: 'unreadable', message: '#7 could not be read: GitHub returned HTTP 404: Not Found' });
+  });
+});
+
+describe('a pull request that is merged or closed meanwhile', () => {
+  for (const [state, kind] of [['merged', 'already-merged'], ['closed', 'closed']] as const) {
+    it(`ends the wait at once when it is ${state}, with the option on`, async () => {
+      const github = new FakeGithub([{ mergeable: 'unknown' }, { mergeable: 'unknown', state }]);
+
+      const { outcome } = await run(github, { endWhenClosed: true });
+
+      assert.equal(outcome.kind, kind);
+      assert.equal(github.reads, 2);
+      assert.deepEqual(github.merges, []);
+    });
+  }
+
+  it('is waited for by default', async () => {
+    const github = new FakeGithub([{ mergeable: 'unknown', state: 'merged' }]);
+
+    assert.equal((await run(github, { waitMs: 0 })).outcome.kind, 'timed-out');
+  });
+});
+
+describe('stopping the wait', () => {
+  it('ends a pause at once', async () => {
+    const stop = new AbortController();
+    const github = new FakeGithub([{ mergeable: 'unknown' }]);
+
+    const { outcome } = await run(github, { pollMs: 60_000, signal: stop.signal, onPhase: () => setImmediate(() => stop.abort()) });
+
+    assert.equal(outcome.kind, 'stopped');
+    assert.equal(github.reads, 1);
+  });
+
+  it('does not merge what was being read when it was stopped', async () => {
+    const stop = new AbortController();
+    const github = new FakeGithub([{}]);
+
+    const running = run(github, { signal: stop.signal });
+    stop.abort();
+
+    assert.equal((await running).outcome.kind, 'stopped');
+    assert.equal(github.reads, 1);
+    assert.deepEqual(github.merges, []);
   });
 });
 

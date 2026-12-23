@@ -3,7 +3,7 @@ import { describe, it } from 'node:test';
 
 import type { PrConflictFixView } from './fix.js';
 import type { FixNowResult } from './service.js';
-import { type ConflictFixResult, fixConflictsAndWait } from './wait.js';
+import { type ConflictFixResult, type ConflictFixWaitOptions, fixConflictsAndWait } from './wait.js';
 
 const STARTED: FixNowResult = { ok: true, prNumber: 7, headBranch: 'chief/x', baseBranch: 'main' };
 
@@ -42,7 +42,7 @@ class World {
     private readonly views: readonly (PrConflictFixView | null)[] = [],
   ) {}
 
-  run(waitMs = 5_000): Promise<ConflictFixResult> {
+  run(waitMs = 5_000, options: ConflictFixWaitOptions = {}): Promise<ConflictFixResult> {
     return fixConflictsAndWait(
       {
         fixNow: (repositoryId, prNumber) => {
@@ -58,7 +58,7 @@ class World {
       },
       'repo',
       7,
-      { pollMs: 1, waitMs },
+      { pollMs: 1, waitMs, ...options },
     );
   }
 }
@@ -168,6 +168,38 @@ describe('fixing a conflict and waiting for the result', () => {
 
     assert.equal(result.outcome, 'dropped');
     assert.match(result.message, /branch moved .* usage limit/);
+  });
+
+  it('starts nothing any more once it is stopped while waiting for a slot', async () => {
+    const stop = new AbortController();
+    const w = new World([refusal('no_free_slot'), STARTED], [SUCCEEDED]);
+
+    const result = await w.run(5_000, { pollMs: 60_000, signal: stop.signal, onProgress: () => stop.abort() });
+
+    assert.equal(result.outcome, 'stopped');
+    assert.equal(w.starts, 1);
+  });
+
+  it('stops following a running fix when it is told not to keep waiting', async () => {
+    const w = new World([STARTED], [view()]);
+
+    const result = await w.run(5_000, { keepWaiting: () => Promise.resolve(w.looks < 3) });
+
+    assert.equal(result.outcome, 'stopped');
+    assert.equal(w.looks, 3);
+  });
+
+  it('tells why it cannot start yet and what the fix is doing', async () => {
+    const said: string[] = [];
+    const w = new World([refusal('no_free_slot', 'No slot.'), STARTED], [view(), view({ phase: 'pushing', attempts: 2 }), SUCCEEDED]);
+
+    await w.run(5_000, { onProgress: (message) => said.push(message) });
+
+    assert.deepEqual(said, [
+      'No slot.',
+      'Conflict fix, attempt 1: Claude Code is resolving the conflicts.',
+      'Conflict fix, attempt 2: pushing the resolution.',
+    ]);
   });
 
   it('does not follow a running row that nothing drives', async () => {

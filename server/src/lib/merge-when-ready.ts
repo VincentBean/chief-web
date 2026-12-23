@@ -1,4 +1,5 @@
 import { GithubApiError, type MergeMethod, type PullRequestMergeability } from './github.js';
+import { pause } from './pause.js';
 
 /**
  * "Wait until GitHub will merge it, then merge it": the step a stack merge
@@ -37,6 +38,14 @@ export interface MergeWhenReadyInput {
    * Off by default.
    */
   readonly waitWhileUnstable?: boolean;
+  /**
+   * End at once, as `already-merged` or `closed`, when somebody else merged
+   * or closed it. Off by default: such a pull request is then waited for like
+   * one GitHub cannot decide on.
+   */
+  readonly endWhenClosed?: boolean;
+  /** Aborting it ends the wait as `stopped`; a merge call already sent is finished. */
+  readonly signal?: AbortSignal;
   readonly onPhase?: (phase: MergeWaitPhase) => void;
 }
 
@@ -48,7 +57,17 @@ export interface MergeWhenReadyInput {
  * whose state could not be read.
  */
 export interface MergeOutcome {
-  readonly kind: 'merged' | 'conflicted' | 'refused' | 'timed-out' | 'unreadable';
+  readonly kind:
+    | 'merged'
+    | 'conflicted'
+    | 'refused'
+    | 'timed-out'
+    | 'unreadable'
+    /** Only with `endWhenClosed`. */
+    | 'already-merged'
+    | 'closed'
+    /** Only with `signal`. */
+    | 'stopped';
   readonly message: string;
 }
 
@@ -66,12 +85,22 @@ export async function mergeWhenReady(github: MergeGithub, input: MergeWhenReadyI
   const { token, slug, number, label, method } = input;
   const deadline = Date.now() + input.waitMs;
   let last = 'GitHub has not decided whether it can be merged yet.';
+  const stopped: MergeOutcome = { kind: 'stopped', message: `${label} was not merged: the merge was stopped.` };
   for (;;) {
+    if (input.signal?.aborted === true) return stopped;
     let state: PullRequestMergeability;
     try {
       state = await github.mergeability(token, slug, number);
     } catch (cause) {
       return { kind: 'unreadable', message: `${label} could not be read: ${describe(cause)}` };
+    }
+    // Asked again after the read, so nothing is merged once it was stopped.
+    if (input.signal?.aborted) return stopped;
+
+    if (input.endWhenClosed === true && state.state !== 'open') {
+      return state.state === 'merged'
+        ? { kind: 'already-merged', message: `${label} was already merged on GitHub.` }
+        : { kind: 'closed', message: `${label} was closed without merging.` };
     }
 
     if (state.mergeable === 'conflicted') {
@@ -103,7 +132,7 @@ export async function mergeWhenReady(github: MergeGithub, input: MergeWhenReadyI
       };
     }
     input.onPhase?.({ phase: 'waiting', waitingOn: last });
-    await pause(input.pollMs);
+    await pause(input.pollMs, input.signal);
   }
 }
 
@@ -119,8 +148,4 @@ function obstacleOf(state: PullRequestMergeability, input: MergeWhenReadyInput):
 
 function describe(cause: unknown): string {
   return cause instanceof Error ? cause.message : String(cause);
-}
-
-function pause(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
 }
