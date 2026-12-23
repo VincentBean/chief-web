@@ -111,6 +111,8 @@ export interface StackMergeOptions {
   readonly pollMs?: number;
   /** How long one pull request may take to become mergeable before the job gives up. */
   readonly waitMs?: number;
+  /** Whether a Merge all is going in a repository; the two would merge the same pull requests. */
+  readonly repositoryMergeRunning?: (repositoryId: string) => boolean;
 }
 
 /** Statuses a stack member is never in: merged work is done. */
@@ -118,6 +120,7 @@ const DONE: readonly SessionStatus[] = ['merged'];
 
 interface Job {
   view: StackMergeJobView;
+  readonly repositoryId: string;
   readonly sessionIds: readonly string[];
   done: Promise<void>;
 }
@@ -127,6 +130,7 @@ export class StackMergeService {
   private readonly jobs = new Map<string, Job>();
   private readonly pollMs: number;
   private readonly waitMs: number;
+  private readonly repositoryMergeRunning: (repositoryId: string) => boolean;
 
   constructor(
     private readonly db: Database,
@@ -136,6 +140,7 @@ export class StackMergeService {
   ) {
     this.pollMs = options.pollMs ?? 15_000;
     this.waitMs = options.waitMs ?? 30 * 60_000;
+    this.repositoryMergeRunning = options.repositoryMergeRunning ?? (() => false);
   }
 
   /**
@@ -173,7 +178,8 @@ export class StackMergeService {
   /**
    * Starts merging the stack that begins with `rootSessionId`, in the
    * background. Refused when it is not the start of a stack, when a merge of
-   * it is already running, and when there is no GitHub token.
+   * it, or a Merge all in its repository, is already running, and when there is
+   * no GitHub token.
    */
   start(rootSessionId: string, method: MergeMethod): StackView {
     if (!(MERGE_METHODS as readonly string[]).includes(method)) {
@@ -185,6 +191,13 @@ export class StackMergeService {
     }
     if (this.jobFor(stack.sessions.map((member) => member.id))?.view.running === true) {
       throw new StackMergeError(409, 'stack_merge_running', 'This stack is already being merged.');
+    }
+    if (this.repositoryMergeRunning(stack.repositoryId)) {
+      throw new StackMergeError(
+        409,
+        'repository_merge_running',
+        'Merge all is running in this repository. Merge the stack once that is over.',
+      );
     }
     const token = getGithubToken(this.db);
     if (token === null) {
@@ -206,13 +219,26 @@ export class StackMergeService {
       startedAt: new Date().toISOString(),
       finishedAt: null,
     };
-    const job: Job = { view, sessionIds: stack.sessions.map((member) => member.id), done: Promise.resolve() };
+    const job: Job = {
+      view,
+      repositoryId: stack.repositoryId,
+      sessionIds: stack.sessions.map((member) => member.id),
+      done: Promise.resolve(),
+    };
     this.jobs.set(rootSessionId, job);
     logger.info('merging a stack', { root: rootSessionId, sessions: stack.sessions.map((member) => member.name), method });
     job.done = this.run(rootSessionId, stack.sessions.map((member) => member.id), token, repository.githubSlug, method)
       .catch((cause: unknown) => this.finish(rootSessionId, `The merge stopped unexpectedly: ${describe(cause)}`))
       .then(() => undefined);
     return this.stack(rootSessionId) ?? stack;
+  }
+
+  /**
+   * Whether a stack of that repository is being merged. Asked of the jobs, not
+   * of `stacks`: a stack is no longer listed once one session of it is left.
+   */
+  running(repositoryId: string): boolean {
+    return [...this.jobs.values()].some((job) => job.view.running && job.repositoryId === repositoryId);
   }
 
   /** One merge, running or finished, by the id `start` gave it; null when there is none. */
