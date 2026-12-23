@@ -14,7 +14,7 @@ import { RepositoryMergeError, type RepositoryMergeJobs, type RepositoryMergeSer
  */
 export function createRepositoryMergesRouter(
   planner: Pick<RepositoryMergeService, 'plan'>,
-  merges: Pick<RepositoryMergeJobs, 'start' | 'latest' | 'job' | 'stop'>,
+  merges: Pick<RepositoryMergeJobs, 'start' | 'latest' | 'all' | 'job' | 'stop'>,
 ): Router {
   const router = Router();
 
@@ -61,6 +61,11 @@ export function createRepositoryMergesRouter(
       .catch((cause: unknown) => {
         respondWithFailure(res, cause);
       });
+  });
+
+  /** The last job of each repository, so that a reloaded page finds a running one without asking GitHub. */
+  router.get('/repository-merges', (_req, res) => {
+    res.status(200).json({ merges: merges.all() });
   });
 
   router.get('/repository-merges/:id', (req, res) => {

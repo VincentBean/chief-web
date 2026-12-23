@@ -1338,6 +1338,41 @@
   .stack__item[data-depth='3'] { padding-left: 3rem; }
   .stack__item[data-depth='4'] { padding-left: 4rem; }
 
+  /* ------------------------------------------------------------- merge all */
+  .mergeall__list {
+    display: flex;
+    flex-direction: column;
+    font-size: var(--text-sm);
+    gap: 0.375rem;
+    list-style: none;
+    margin: 0;
+    overflow-wrap: anywhere;
+    padding: 0;
+  }
+
+  .mergeall__list--ordered {
+    list-style: decimal;
+    padding-left: 1.75rem;
+  }
+
+  .mergeall__title {
+    font-size: var(--text-xs);
+    margin-bottom: 0.25rem;
+  }
+
+  .mergeall__current {
+    align-items: center;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.25rem 0.5rem;
+    overflow-wrap: anywhere;
+  }
+
+  .mergeall__reason {
+    color: var(--color-fg-muted);
+    display: block;
+  }
+
   /* --------------------------------------------------------------- threads */
   .pr__toggle .icon:last-child {
     transition: transform var(--motion-fast) var(--ease-standard);

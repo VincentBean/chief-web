@@ -192,6 +192,11 @@ export class RepositoryMergeJobs {
     return this.jobs.get(repositoryId)?.view ?? null;
   }
 
+  /** The last job of every repository that had one since the server started. */
+  all(): RepositoryMergeJobView[] {
+    return [...this.jobs.values()].map((job) => job.view);
+  }
+
   /** One job by its id; null when it is unknown or a later one of its repository replaced it. */
   job(id: string): RepositoryMergeJobView | null {
     return this.byId(id)?.view ?? null;
