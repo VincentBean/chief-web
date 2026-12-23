@@ -328,6 +328,22 @@
     flex-wrap: nowrap;
   }
 
+  /* A row's checkbox in front of what it selects, and the header's likewise. */
+  .cell-tick {
+    align-items: center;
+    display: flex;
+    gap: 0.625rem;
+  }
+
+  .cell-tick > .cell-stack {
+    flex: 1;
+  }
+
+  /* "Tick all" for a table whose header is hidden because its rows are cards. */
+  .table-tick-all {
+    display: none;
+  }
+
   .cell-stack {
     display: flex;
     flex-direction: column;
@@ -385,6 +401,11 @@
    * borders on mobile, so the panel's would double up.
    */
   @variant max-md {
+    .table-tick-all {
+      display: block;
+      padding-left: 0.75rem;
+    }
+
     .table-wrap--cards.panel {
       background-color: transparent;
       border: 0;
@@ -823,6 +844,12 @@
     flex-direction: column;
     font-size: var(--text-sm);
     gap: 0.625rem;
+  }
+
+  .dialog__names {
+    max-height: 30vh;
+    overflow-wrap: anywhere;
+    overflow-y: auto;
   }
 
   .dialog__actions {
