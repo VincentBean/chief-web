@@ -2757,7 +2757,8 @@ export async function rejectSentryPlan(id: string, reason?: string): Promise<Sen
 
 /**
  * Most issues one fix session may cover, mirroring the server's
- * `MAX_FIX_BATCH`. A longer batch is a 400, so the tab stops ticking there.
+ * `MAX_FIX_BATCH`. A longer batch is a 400, so the page splits
+ * what is ticked into several sessions.
  */
 export const MAX_SENTRY_FIX_BATCH = 10;
 
