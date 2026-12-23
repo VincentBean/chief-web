@@ -156,7 +156,7 @@ function ownRefusal(db: Database, repositoryId: string, { pull, session, heldFor
 }
 
 /** What chief-web is still doing on a pull request, as a sentence; null when nothing. */
-function busyWith(db: Database, repositoryId: string, number: number, session: Session | null): string | null {
+export function busyWith(db: Database, repositoryId: string, number: number, session: Session | null): string | null {
   switch (session?.status) {
     case 'reviewing':
       return 'Its code review is still running.';
@@ -197,7 +197,7 @@ function sessionOf(sessions: readonly Session[], pull: OpenPullRequest): Session
   );
 }
 
-function opened(session: Session, pull: OpenPullRequest): boolean {
+export function opened(session: Session, pull: Pick<OpenPullRequest, 'number'>): boolean {
   return session.prUrl !== null && pullRequestNumberOf(session.prUrl) === pull.number;
 }
 

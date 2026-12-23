@@ -1,4 +1,14 @@
 export {
+  createRepositoryMergeJobs,
+  type MergedEntry,
+  type MergeListEntry,
+  type RepositoryMergeJobView,
+  RepositoryMergeJobs,
+  type RepositoryMergeOptions,
+  type RepositoryMergePhase,
+  type SkippedEntry,
+} from './job.js';
+export {
   type LeftOutPullRequest,
   type LeftOutReason,
   type MergePlan,

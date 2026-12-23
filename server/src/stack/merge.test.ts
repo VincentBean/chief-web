@@ -26,6 +26,7 @@ class FakeGithub implements StackMergeGithub {
   mergeability(_token: string, _slug: string, number: number): Promise<PullRequestMergeability> {
     return Promise.resolve({
       number,
+      state: 'open',
       mergeable: 'clean',
       mergeableState: 'clean',
       headSha: `sha-${String(number)}`,
