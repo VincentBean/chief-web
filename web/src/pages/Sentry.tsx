@@ -1,4 +1,4 @@
-import { type ReactNode, useCallback, useEffect, useRef, useState } from 'react';
+import { type ReactNode, useCallback, useEffect, useId, useRef, useState } from 'react';
 
 import {
   approveSentryPlan,
@@ -16,6 +16,7 @@ import {
   sessionPath,
   unapproveSentryPlan,
 } from '../api.ts';
+import { type Bulk, BulkBar, TickAll, TickRow, useBulkRun, useSelection } from '../bulk.tsx';
 import { ConfirmDialog } from '../ConfirmDialog.tsx';
 import { describeError, redirectIfUnauthorised, useAppData } from '../data.tsx';
 import { Icon } from '../Icon.tsx';
@@ -161,6 +162,12 @@ export function Sentry() {
     void refreshStats();
   };
 
+  /** A bulk run decided its last issue; the message is null when nothing in it succeeded. */
+  const runEnded = (message: string | null): void => {
+    if (message !== null) toast.ok(message);
+    void refreshStats();
+  };
+
   return (
     <div className="page">
       <PageHeader
@@ -224,17 +231,33 @@ export function Sentry() {
                 section={section}
                 rows={rows}
                 onChanged={changed}
+                onDecided={replace}
+                onRunEnd={runEnded}
                 onStarted={(sessions, count) => {
-                  const issuesText = `${String(count)} ${count === 1 ? 'issue' : 'issues'}`;
-                  toast.ok(
-                    sessions.length === 1
-                      ? `${sessions[0]?.name ?? 'A session'} is fixing ${issuesText}.`
-                      : `${String(sessions.length)} sessions are fixing ${issuesText}.`,
-                  );
+                  if (sessions.length > 0) {
+                    toast.ok(
+                      sessions.length === 1
+                        ? `${sessions[0]?.name ?? 'A session'} is fixing ${countIssues(count)}.`
+                        : `${String(sessions.length)} sessions are fixing ${countIssues(count)}.`,
+                    );
+                  }
                   // The 201 carries the session, not the issues, so the list is
-                  // read again: every issue of the batch is `working` now.
+                  // read again: every issue of the batch is `working` now. After a
+                  // refusal too: the last allowed attempt moves its issues on.
                   load({ refresh: true });
                 }}
+              />
+            );
+          }
+          if (section.key === 'planned') {
+            return (
+              <PlannedSection
+                key={section.key}
+                section={section}
+                rows={rows}
+                onChanged={changed}
+                onDecided={replace}
+                onRunEnd={runEnded}
               />
             );
           }
@@ -248,13 +271,9 @@ export function Sentry() {
               {rows.length === 0 && <p className="muted">{section.empty}</p>}
               {rows.length > 0 && (
                 <ul className="rows rows--divided">
-                  {rows.map((issue) =>
-                    section.key === 'planned' ? (
-                      <PlanRow key={issue.id} issue={issue} onChanged={changed} />
-                    ) : (
-                      <IssueRow key={issue.id} issue={issue} showState={section.key === 'working'} />
-                    ),
-                  )}
+                  {rows.map((issue) => (
+                    <IssueRow key={issue.id} issue={issue} showState={section.key === 'working'} />
+                  ))}
                 </ul>
               )}
             </Panel>
@@ -265,89 +284,372 @@ export function Sentry() {
 }
 
 /**
- * The approved issues, and the one button that turns a batch of them into a
- * session (US-009).
+ * Which rows of a section have their plan open in the editor.
  *
- * The selection is this section's own state and is deliberately not lifted:
- * nothing outside it reads which rows are ticked, and a decision taken in the
- * section above must not disturb it. It is kept as a list of ids rather than of
- * rows, and filtered against what is on screen on every render, so an id that
- * has left the section — its session has just started, or someone else decided
- * it — cannot be counted or sent.
+ * It is the section's state rather than the row's, because such a row may not
+ * be ticked: a bulk decision would go over, or lose, what is being typed. An id
+ * whose row left the section is forgotten, as the draft went with the row.
+ */
+interface EditingRows {
+  has(id: string): boolean;
+  set(id: string, on: boolean): void;
+}
+
+function useEditingRows(rows: readonly SentryIssue[]): EditingRows {
+  const [ids, setIds] = useState<readonly string[]>([]);
+  const open = ids.filter((id) => rows.some((row) => row.id === id));
+  // Adjusting state while rendering, as `useSelection` does.
+  if (open.length !== ids.length) setIds(open);
+
+  return {
+    has: (id) => open.includes(id),
+    set: (id, on) =>
+      setIds((current) => {
+        const others = current.filter((other) => other !== id);
+        return on ? [...others, id] : others;
+      }),
+  };
+}
+
+/** Whether there is a plan to approve as it is stored. */
+function hasPlan(issue: SentryIssue): boolean {
+  return issue.plan !== null && issue.plan.trim() !== '';
+}
+
+function countIssues(count: number): string {
+  return `${String(count)} ${count === 1 ? 'issue' : 'issues'}`;
+}
+
+/** One decision for every ticked issue. */
+interface Decision {
+  /** What the bar says is happening: "Approving". */
+  readonly label: string;
+  readonly issues: readonly SentryIssue[];
+  /** The toast afterwards, given how many issues it worked for: "3 issues". */
+  readonly done: (count: string) => string;
+  readonly request: (issue: SentryIssue) => Promise<SentryIssue>;
+}
+
+/** Sends a decision once per issue, moving each row as the server answers. */
+function decideAll(
+  bulk: Bulk,
+  { label, issues, done, request }: Decision,
+  onDecided: (issue: SentryIssue) => void,
+  onRunEnd: (message: string | null) => void,
+): void {
+  void bulk
+    .run({
+      label,
+      items: issues,
+      idsOf: (issue) => [issue.id],
+      nameOf: (issue) => issue.shortId,
+      action: async (issue) => onDecided(await request(issue)),
+    })
+    .then(({ succeeded, stopped }) => {
+      if (stopped) return;
+      onRunEnd(succeeded.length === 0 ? null : done(countIssues(succeeded.length)));
+    });
+}
+
+/**
+ * The plans waiting on a decision, one by one or several at once (US-003).
  *
- * One session is one branch and one pull request, so a batch is one repository:
- * the first tick decides which, and the rest of the rows go quiet until the
- * selection is cleared. The server enforces the same rule; the checkbox exists
- * so the operator never has to be told off for it.
+ * A bulk decision is the row's own request once per ticked issue. Every answer
+ * moves its row straight away, but the toast and the sidebar's count wait for
+ * the end of the run.
+ */
+function PlannedSection({
+  section,
+  rows,
+  onChanged,
+  onDecided,
+  onRunEnd,
+}: {
+  readonly section: (typeof SECTIONS)[number];
+  readonly rows: readonly SentryIssue[];
+  readonly onChanged: (issue: SentryIssue, message: string) => void;
+  /** One issue of a bulk run was decided. */
+  readonly onDecided: (issue: SentryIssue) => void;
+  /** A bulk run is over; the message is null when nothing in it succeeded. */
+  readonly onRunEnd: (message: string | null) => void;
+}) {
+  const editing = useEditingRows(rows);
+  const selection = useSelection(rows.filter((row) => !editing.has(row.id)).map((row) => row.id));
+  const bulk = useBulkRun(selection);
+  const [rejecting, setRejecting] = useState(false);
+
+  const ticked = rows.filter((row) => selection.has(row.id));
+  // A ticked issue without a plan can still be rejected.
+  const approvable = ticked.filter(hasPlan);
+
+  const decide = (decision: Decision): void => decideAll(bulk, decision, onDecided, onRunEnd);
+
+  return (
+    <Panel
+      title={section.title}
+      icon={section.icon}
+      meta={<span className="panel__meta muted">{String(rows.length)}</span>}
+    >
+      {rows.length === 0 && <p className="muted">{section.empty}</p>}
+      {rows.length > 0 && (
+        <>
+          <TickAll selection={selection} label="Select all" disabled={bulk.running} />
+          <ul className="rows rows--divided">
+            {rows.map((issue) => (
+              <PlanRow
+                key={issue.id}
+                issue={issue}
+                editing={editing.has(issue.id)}
+                onEditing={(on) => editing.set(issue.id, on)}
+                // The run may be about to decide any of them.
+                locked={bulk.running}
+                onChanged={onChanged}
+                select={
+                  <TickRow
+                    selection={selection}
+                    id={issue.id}
+                    label={`Select ${issue.shortId}`}
+                    disabled={bulk.running || editing.has(issue.id)}
+                  />
+                }
+              />
+            ))}
+          </ul>
+        </>
+      )}
+
+      <BulkBar selection={selection} bulk={bulk}>
+        <button
+          type="button"
+          className="button button--danger"
+          onClick={() => setRejecting(true)}
+          disabled={ticked.length === 0}
+        >
+          <Icon name="x" />
+          Reject ({String(ticked.length)})
+        </button>
+        <button
+          type="button"
+          className="button button--primary"
+          onClick={() =>
+            decide({
+              label: 'Approving',
+              issues: approvable,
+              done: (count) => `Approved ${count}.`,
+              request: (issue) => approveSentryPlan(issue.id),
+            })
+          }
+          disabled={approvable.length === 0}
+        >
+          <Icon name="check" />
+          Approve ({String(approvable.length)})
+        </button>
+      </BulkBar>
+
+      <RejectDialog
+        open={rejecting}
+        issues={ticked}
+        onConfirm={(reason) => {
+          // Closed first: the bar behind it shows the progress.
+          setRejecting(false);
+          decide({
+            label: 'Rejecting',
+            issues: ticked,
+            done: (count) => `Rejected ${count}.`,
+            request: (issue) => rejectSentryPlan(issue.id, reason),
+          });
+        }}
+        onCancel={() => setRejecting(false)}
+      />
+    </Panel>
+  );
+}
+
+/**
+ * Confirms rejecting one plan or several, with one optional reason that every
+ * issue gets.
+ */
+function RejectDialog({
+  open,
+  issues,
+  busy = false,
+  onConfirm,
+  onCancel,
+}: {
+  readonly open: boolean;
+  readonly issues: readonly SentryIssue[];
+  readonly busy?: boolean;
+  /** The reason is undefined when none was given. */
+  readonly onConfirm: (reason: string | undefined) => void;
+  readonly onCancel: () => void;
+}) {
+  const reasonId = useId();
+  const [reason, setReason] = useState('');
+  const [wasOpen, setWasOpen] = useState(open);
+  // Every opening starts with an empty reason.
+  if (open !== wasOpen) {
+    setWasOpen(open);
+    if (open) setReason('');
+  }
+
+  const text = reason.trim();
+  const tooLong = text.length > MAX_SENTRY_PLAN_CHARS;
+  const several = issues.length > 1;
+  const names = issues.map((issue) => issue.shortId).join(', ');
+
+  return (
+    <ConfirmDialog
+      open={open}
+      title={several ? `Reject the plans for ${countIssues(issues.length)}?` : `Reject the plan for ${names}?`}
+      confirmLabel={several ? `Reject ${String(issues.length)} plans` : 'Reject plan'}
+      busyLabel="Rejecting…"
+      busy={busy}
+      confirmDisabled={issues.length === 0 || tooLong}
+      danger
+      onConfirm={() => onConfirm(text === '' ? undefined : text)}
+      onCancel={onCancel}
+    >
+      {several ? (
+        <>
+          <p>
+            The issues move to <strong>Cannot fix</strong>, and chief-web also resolves them in Sentry so the poller does not
+            bring them back and propose the same plans again.
+          </p>
+          <p className="row__meta mono">{names}</p>
+        </>
+      ) : (
+        <p>
+          The issue moves to <strong>Cannot fix</strong>, and chief-web also resolves it in Sentry so the poller does not bring it
+          back and propose the same plan again.
+        </p>
+      )}
+      <div className="field">
+        <label className="field__label" htmlFor={reasonId}>
+          Reason (optional)
+        </label>
+        <textarea
+          id={reasonId}
+          className="field__input field__textarea"
+          value={reason}
+          onChange={(event) => setReason(event.target.value)}
+          rows={4}
+          placeholder="The stack trace is in a vendored file we do not own."
+        />
+        <p className="field__hint">
+          {tooLong
+            ? `A reason can be at most ${MAX_SENTRY_PLAN_CHARS.toLocaleString()} characters.`
+            : several
+              ? 'Kept as the explanation of every one of these issues when given.'
+              : 'Kept as the issue’s explanation when given.'}
+        </p>
+      </div>
+    </ConfirmDialog>
+  );
+}
+
+/**
+ * The approved issues, and what can be done with several of them at once:
+ * turn them into fix sessions (US-009), send them back for review, or reject
+ * them (US-004).
+ *
+ * One session is one branch and one pull request, so it covers one repository
+ * and at most {@link MAX_SENTRY_FIX_BATCH} issues. The server enforces that;
+ * here any rows can be ticked together and {@link batchesByRepository} splits
+ * them, one request per session. A session that cannot be created does not stop
+ * the ones after it, and its issues stay ticked.
  *
  * **Create fix session for all** skips the ticking: it sends every approved
- * issue, one session per repository and at most {@link MAX_SENTRY_FIX_BATCH}
- * issues per session, one request after the other.
+ * issue, split the same way, and stops at the first failure.
  */
 function ApprovedSection({
   section,
   rows,
   onChanged,
+  onDecided,
+  onRunEnd,
   onStarted,
 }: {
   readonly section: (typeof SECTIONS)[number];
   readonly rows: readonly SentryIssue[];
   readonly onChanged: (issue: SentryIssue, message: string) => void;
+  /** One issue of a bulk run was decided. */
+  readonly onDecided: (issue: SentryIssue) => void;
+  /** A bulk decision is over; the message is null when nothing in it succeeded. */
+  readonly onRunEnd: (message: string | null) => void;
+  /** Creating sessions is over; `sessions` is empty when none could be created. */
   readonly onStarted: (sessions: readonly SentryFixSession[], count: number) => void;
 }) {
-  const [ticked, setTicked] = useState<readonly string[]>([]);
-  const [confirming, setConfirming] = useState<'selected' | 'all' | null>(null);
+  const editing = useEditingRows(rows);
+  const selection = useSelection(rows.filter((row) => !editing.has(row.id)).map((row) => row.id));
+  const bulk = useBulkRun(selection);
+  const [dialog, setDialog] = useState<'selected' | 'all' | 'reject' | null>(null);
+  // Only for "for all"; a run over the ticked issues is `bulk.running`.
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const onScreen = new Set(rows.map((row) => row.id));
-  const selected = ticked.filter((id) => onScreen.has(id));
-  const batch = rows.filter((row) => selected.includes(row.id));
-  // The repository the batch is already committed to, once anything is ticked.
-  const repository: SentryIssue | null = batch[0] ?? null;
-  const full = selected.length >= MAX_SENTRY_FIX_BATCH;
-
-  const unavailable = (row: SentryIssue): boolean =>
-    busy ||
-    (repository !== null && row.repositoryId !== repository.repositoryId) ||
-    (full && !selected.includes(row.id));
-
-  const toggle = (id: string, on: boolean): void => {
-    setError(null);
-    setTicked(on ? [...selected, id] : selected.filter((other) => other !== id));
-  };
-
+  const locked = busy || bulk.running;
+  const ticked = rows.filter((row) => selection.has(row.id));
+  const tickedBatches = batchesByRepository(ticked);
   const allBatches = batchesByRepository(rows);
 
+  const decide = (decision: Decision): void => {
+    setError(null);
+    decideAll(bulk, decision, onDecided, onRunEnd);
+  };
+
+  /** Creates one session per batch of the ticked issues. */
+  const fixTicked = (): void => {
+    // Closed first: the bar behind it shows the progress.
+    setDialog(null);
+    setError(null);
+    const created: SentryFixSession[] = [];
+    void bulk
+      .run({
+        label: 'Creating fix session',
+        items: tickedBatches,
+        idsOf: (ids) => ids,
+        nameOf: (ids) => {
+          const { repositoryName, shortIds } = describeBatch(ids, ticked);
+          return `${repositoryName} (${shortIds})`;
+        },
+        action: async (ids) => {
+          created.push(await createSentryFixSession(ids));
+        },
+      })
+      .then(({ succeeded, stopped }) => {
+        if (stopped) return;
+        onStarted(created, succeeded.flat().length);
+      });
+  };
+
   /**
-   * Creates one session per batch, in order. A failure stops the run: the
-   * sessions already created stand, their issues are `working`, and the rest
-   * stay approved for the next press.
+   * Creates one session per batch of all approved issues, in order. A failure
+   * stops the run: the sessions already created stand, their issues are
+   * `working`, and the rest stay approved for the next press.
    */
-  const run = (batches: readonly (readonly string[])[]): void => {
-    if (batches.length === 0) return;
+  const fixAll = (): void => {
+    if (allBatches.length === 0) return;
     setBusy(true);
     setError(null);
     void (async () => {
       const created: SentryFixSession[] = [];
       let count = 0;
       try {
-        for (const ids of batches) {
+        for (const ids of allBatches) {
           created.push(await createSentryFixSession(ids));
           count += ids.length;
         }
-        setTicked([]);
+        selection.clear();
       } catch (cause: unknown) {
         if (redirectIfUnauthorised(cause)) return;
-        // The ticks stay, because pressing the button again is the whole retry.
         setError(
           created.length === 0
             ? describeError(cause)
-            : `${describeError(cause)} (${String(created.length)} of ${String(batches.length)} sessions were created before this)`,
+            : `${describeError(cause)} (${String(created.length)} of ${String(allBatches.length)} sessions were created before this)`,
         );
       } finally {
         // The dialog closes so an error is not hidden behind it.
-        setConfirming(null);
+        setDialog(null);
         setBusy(false);
         if (created.length > 0) onStarted(created, count);
       }
@@ -360,26 +662,10 @@ function ApprovedSection({
       icon={section.icon}
       meta={<span className="panel__meta muted">{String(rows.length)}</span>}
       actions={
-        <>
-          <button
-            type="button"
-            className="button"
-            onClick={() => setConfirming('all')}
-            disabled={busy || rows.length === 0}
-          >
-            <Icon name="play" />
-            Create fix session for all
-          </button>
-          <button
-            type="button"
-            className="button button--primary"
-            onClick={() => setConfirming('selected')}
-            disabled={busy || selected.length === 0}
-          >
-            <Icon name="play" />
-            {selected.length === 0 ? 'Create fix session' : `Create fix session (${String(selected.length)})`}
-          </button>
-        </>
+        <button type="button" className="button" onClick={() => setDialog('all')} disabled={locked || rows.length === 0}>
+          <Icon name="play" />
+          Create fix session for all
+        </button>
       }
     >
       {error !== null && (
@@ -390,92 +676,170 @@ function ApprovedSection({
       {rows.length === 0 && <p className="muted">{section.empty}</p>}
       {rows.length > 0 && (
         <>
+          <TickAll selection={selection} label="Select all" disabled={locked} />
           <ul className="rows rows--divided">
             {rows.map((issue) => (
               <PlanRow
                 key={issue.id}
                 issue={issue}
+                editing={editing.has(issue.id)}
+                onEditing={(on) => editing.set(issue.id, on)}
                 // The session is built from the plans as they stand when it is
                 // created, so nothing on a row may change while that happens.
-                locked={busy}
+                locked={locked}
                 onChanged={onChanged}
                 select={
-                  <label className="checkbox">
-                    <input
-                      type="checkbox"
-                      checked={selected.includes(issue.id)}
-                      disabled={unavailable(issue)}
-                      onChange={(event) => toggle(issue.id, event.target.checked)}
-                      aria-label={`Include ${issue.shortId} in the fix session`}
-                    />
-                  </label>
+                  <TickRow
+                    selection={selection}
+                    id={issue.id}
+                    label={`Select ${issue.shortId}`}
+                    disabled={locked || editing.has(issue.id)}
+                  />
                 }
               />
             ))}
           </ul>
-          {repository !== null && rows.some((row) => row.repositoryId !== repository.repositoryId) && (
-            <p className="field__hint">
-              A batch is one branch and one pull request, so it covers a single repository — only other{' '}
-              {repository.repositoryName} issues can be ticked.
-            </p>
-          )}
-          {full && <p className="field__hint">A session covers at most {String(MAX_SENTRY_FIX_BATCH)} issues; untick one to pick another.</p>}
         </>
       )}
 
-      <ConfirmDialog
-        open={confirming === 'selected'}
-        title={`Create one session fixing ${String(selected.length)} ${selected.length === 1 ? 'issue' : 'issues'} in ${repository?.repositoryName ?? 'this repository'}?`}
-        confirmLabel="Create fix session"
-        busyLabel="Creating…"
-        busy={busy}
-        confirmDisabled={selected.length === 0}
-        onConfirm={() => run([selected])}
-        onCancel={() => setConfirming(null)}
-      >
-        <p>
-          One agent session fixes all of them on one branch and opens one pull request, so they are reviewed and merged together.
-          Each issue moves to <strong>Working</strong> and links to the session.
-        </p>
-        <p className="row__meta mono">{batch.map((issue) => issue.shortId).join(', ')}</p>
-      </ConfirmDialog>
+      <BulkBar selection={selection} bulk={bulk}>
+        <button
+          type="button"
+          className="button button--danger"
+          onClick={() => setDialog('reject')}
+          disabled={busy || ticked.length === 0}
+        >
+          <Icon name="x" />
+          Reject ({String(ticked.length)})
+        </button>
+        <button
+          type="button"
+          className="button"
+          onClick={() =>
+            decide({
+              label: 'Moving back',
+              issues: ticked,
+              done: (count) => `Moved ${count} back to Needs your decision.`,
+              request: (issue) => unapproveSentryPlan(issue.id),
+            })
+          }
+          disabled={busy || ticked.length === 0}
+        >
+          <Icon name="arrow-left" />
+          Back to review ({String(ticked.length)})
+        </button>
+        <button
+          type="button"
+          className="button button--primary"
+          onClick={() => setDialog('selected')}
+          disabled={busy || ticked.length === 0}
+        >
+          <Icon name="play" />
+          Create fix session ({String(ticked.length)})
+        </button>
+      </BulkBar>
 
-      <ConfirmDialog
-        open={confirming === 'all'}
-        title={
-          allBatches.length === 1
-            ? `Create one session fixing all ${String(rows.length)} approved ${rows.length === 1 ? 'issue' : 'issues'}?`
-            : `Create ${String(allBatches.length)} sessions fixing all ${String(rows.length)} approved issues?`
-        }
-        confirmLabel={allBatches.length === 1 ? 'Create fix session' : `Create ${String(allBatches.length)} fix sessions`}
-        busyLabel="Creating…"
+      <RejectDialog
+        open={dialog === 'reject'}
+        issues={ticked}
+        onConfirm={(reason) => {
+          setDialog(null);
+          decide({
+            label: 'Rejecting',
+            issues: ticked,
+            done: (count) => `Rejected ${count}.`,
+            request: (issue) => rejectSentryPlan(issue.id, reason),
+          });
+        }}
+        onCancel={() => setDialog(null)}
+      />
+
+      <FixSessionDialog
+        open={dialog === 'selected'}
+        subject={countIssues(ticked.length)}
+        rows={ticked}
+        batches={tickedBatches}
+        onConfirm={fixTicked}
+        onCancel={() => setDialog(null)}
+      />
+
+      <FixSessionDialog
+        open={dialog === 'all'}
+        subject={`all ${String(rows.length)} approved ${rows.length === 1 ? 'issue' : 'issues'}`}
+        rows={rows}
+        batches={allBatches}
         busy={busy}
-        confirmDisabled={rows.length === 0}
-        onConfirm={() => run(allBatches)}
-        onCancel={() => setConfirming(null)}
-      >
-        <p>
-          {allBatches.length === 1
-            ? 'One agent session fixes all of them on one branch and opens one pull request.'
-            : `A session covers one repository and at most ${String(MAX_SENTRY_FIX_BATCH)} issues, so they are split into one session per batch below, each with its own pull request.`}{' '}
-          Each issue moves to <strong>Working</strong> and links to its session.
-        </p>
-        {allBatches.map((ids) => {
-          const issuesInBatch = rows.filter((row) => ids.includes(row.id));
-          return (
-            <p key={ids[0]} className="row__meta">
-              {issuesInBatch[0]?.repositoryName}:{' '}
-              <span className="mono">{issuesInBatch.map((issue) => issue.shortId).join(', ')}</span>
-            </p>
-          );
-        })}
-      </ConfirmDialog>
+        onConfirm={fixAll}
+        onCancel={() => setDialog(null)}
+      />
     </Panel>
   );
 }
 
+/** Confirms creating fix sessions, listing which issues each of them gets. */
+function FixSessionDialog({
+  open,
+  subject,
+  rows,
+  batches,
+  busy = false,
+  onConfirm,
+  onCancel,
+}: {
+  readonly open: boolean;
+  /** What is fixed, for the title: "3 issues". */
+  readonly subject: string;
+  readonly rows: readonly SentryIssue[];
+  /** The ids of `rows`, one list per session. */
+  readonly batches: readonly (readonly string[])[];
+  readonly busy?: boolean;
+  readonly onConfirm: () => void;
+  readonly onCancel: () => void;
+}) {
+  const single = batches.length === 1;
+  return (
+    <ConfirmDialog
+      open={open}
+      title={single ? `Create one session fixing ${subject}?` : `Create ${String(batches.length)} sessions fixing ${subject}?`}
+      confirmLabel={single ? 'Create fix session' : `Create ${String(batches.length)} fix sessions`}
+      busyLabel="Creating…"
+      busy={busy}
+      confirmDisabled={batches.length === 0}
+      onConfirm={onConfirm}
+      onCancel={onCancel}
+    >
+      <p>
+        {single
+          ? 'One agent session fixes all of them on one branch and opens one pull request.'
+          : `A session covers one repository and at most ${String(MAX_SENTRY_FIX_BATCH)} issues, so they are split into one session per batch below, each with its own pull request.`}{' '}
+        Each issue moves to <strong>Working</strong> and links to its session.
+      </p>
+      {batches.map((ids) => {
+        const { repositoryName, shortIds } = describeBatch(ids, rows);
+        return (
+          <p key={ids[0]} className="row__meta">
+            {repositoryName}: <span className="mono">{shortIds}</span>
+          </p>
+        );
+      })}
+    </ConfirmDialog>
+  );
+}
+
+/** The repository and the issues of one batch, as the operator knows them. */
+function describeBatch(
+  ids: readonly string[],
+  rows: readonly SentryIssue[],
+): { readonly repositoryName: string; readonly shortIds: string } {
+  const issues = rows.filter((row) => ids.includes(row.id));
+  return {
+    repositoryName: issues[0]?.repositoryName ?? '',
+    shortIds: issues.map((issue) => issue.shortId).join(', '),
+  };
+}
+
 /**
- * Every approved issue as the batches the server accepts: grouped by
+ * Approved issues as the batches the server accepts: grouped by
  * repository, in the order the rows are listed, and cut into chunks of at most
  * {@link MAX_SENTRY_FIX_BATCH}.
  */
@@ -500,31 +864,35 @@ function batchesByRepository(rows: readonly SentryIssue[]): string[][] {
  * everything that can still be done to it (US-008): edit it, approve it, send
  * an approved one back for review, or reject it.
  *
- * The state is the row's own: two rows being edited at once is normal — a plan
- * is read, half-rewritten, left alone while the next one is read — and a
- * failure belongs beside the button that caused it rather than at the top of
+ * The state is the row's own, except for whether it is being edited, which its
+ * section needs to know. Two rows being edited at once is normal — a plan is
+ * read, half-rewritten, left alone while the next one is read — and a failure
+ * belongs beside the button that caused it rather than at the top of
  * the page. Nothing is optimistic: the row only moves when the server has said
  * it moved, so a refused decision leaves the plan, the edit and the buttons
  * exactly as they were.
  */
 function PlanRow({
   issue,
+  editing,
+  onEditing,
   select,
   locked = false,
   onChanged,
 }: {
   readonly issue: SentryIssue;
-  /** The batch checkbox, on approved rows. */
+  /** Whether the plan is open in the editor. */
+  readonly editing: boolean;
+  readonly onEditing: (on: boolean) => void;
+  /** The row's checkbox. */
   readonly select?: ReactNode;
-  /** Every button off, while a session is being created from the batch. */
+  /** Every button off, while the ticked rows are being acted on. */
   readonly locked?: boolean;
   readonly onChanged: (issue: SentryIssue, message: string) => void;
 }) {
   const approved = issue.status === 'approved';
-  const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(issue.plan ?? '');
   const [rejecting, setRejecting] = useState(false);
-  const [reason, setReason] = useState('');
   const [busy, setBusy] = useState<'approve' | 'save' | 'unapprove' | 'reject' | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -543,7 +911,7 @@ function PlanRow({
     work
       .then((updated) => {
         setRejecting(false);
-        setEditing(false);
+        onEditing(false);
         onChanged(updated, message);
       })
       .catch((cause: unknown) => {
@@ -566,7 +934,7 @@ function PlanRow({
   const save = (): void => {
     if (emptyEdit || tooLong) return;
     if (submission === undefined) {
-      setEditing(false);
+      onEditing(false);
       return;
     }
     settle(saveSentryPlan(issue.id, submission), 'save', `Saved the plan for ${issue.shortId}.`);
@@ -576,13 +944,8 @@ function PlanRow({
     settle(unapproveSentryPlan(issue.id), 'unapprove', `Moved ${issue.shortId} back to Needs your decision.`);
   };
 
-  const reject = (): void => {
-    const text = reason.trim();
-    settle(
-      rejectSentryPlan(issue.id, text === '' ? undefined : text),
-      'reject',
-      `Rejected the plan for ${issue.shortId}.`,
-    );
+  const reject = (reason: string | undefined): void => {
+    settle(rejectSentryPlan(issue.id, reason), 'reject', `Rejected the plan for ${issue.shortId}.`);
   };
 
   return (
@@ -625,7 +988,7 @@ function PlanRow({
           className="button button--quiet"
           onClick={() => {
             setDraft(issue.plan ?? '');
-            setEditing(!editing);
+            onEditing(!editing);
           }}
           disabled={disabled}
         >
@@ -641,10 +1004,7 @@ function PlanRow({
         <button
           type="button"
           className="button button--danger"
-          onClick={() => {
-            setReason('');
-            setRejecting(true);
-          }}
+          onClick={() => setRejecting(true)}
           disabled={disabled}
         >
           <Icon name="x" />
@@ -675,40 +1035,13 @@ function PlanRow({
         )}
       </div>
 
-      <ConfirmDialog
+      <RejectDialog
         open={rejecting}
-        title={`Reject the plan for ${issue.shortId}?`}
-        confirmLabel="Reject plan"
-        busyLabel="Rejecting…"
+        issues={[issue]}
         busy={busy === 'reject'}
-        confirmDisabled={reason.trim().length > MAX_SENTRY_PLAN_CHARS}
-        danger
         onConfirm={reject}
         onCancel={() => setRejecting(false)}
-      >
-        <p>
-          The issue moves to <strong>Cannot fix</strong>, and chief-web also resolves it in Sentry so the poller does not bring it
-          back and propose the same plan again.
-        </p>
-        <div className="field">
-          <label className="field__label" htmlFor={`reject-reason-${issue.id}`}>
-            Reason (optional)
-          </label>
-          <textarea
-            id={`reject-reason-${issue.id}`}
-            className="field__input field__textarea"
-            value={reason}
-            onChange={(event) => setReason(event.target.value)}
-            rows={4}
-            placeholder="The stack trace is in a vendored file we do not own."
-          />
-          <p className="field__hint">
-            {reason.trim().length > MAX_SENTRY_PLAN_CHARS
-              ? `A reason can be at most ${MAX_SENTRY_PLAN_CHARS.toLocaleString()} characters.`
-              : 'Kept as the issue’s explanation when given.'}
-          </p>
-        </div>
-      </ConfirmDialog>
+      />
     </IssueRow>
   );
 }

@@ -83,11 +83,14 @@ background, instead of babysitting one terminal per feature.
 - **Fixes merge conflicts.** It checks its own open pull requests and resolves
   conflicts with the base branch by itself.
   [Merge conflicts](docs/merge-conflicts.md)
+- **Merges a whole repository.** **Merge all** merges its open `chief/` pull
+  requests one by one, fixing conflicts on the way.
+  [Merge all](docs/interface.md#merge-all)
 - **Fixes Sentry errors.** Link a Sentry project and it works out which errors
   a code change can fix and proposes a plan for each. Nothing is built until you
-  approve one: tick the approved issues you want and they become a single
-  session behind a single pull request. Merge it and the issues are resolved in
-  Sentry too. [Sentry](docs/sentry.md)
+  approve one: tick the approved issues you want and they become one session and
+  one pull request per repository, for up to 10 issues each. Merge it and the
+  issues are resolved in Sentry too. [Sentry](docs/sentry.md)
 - **Plans Plane stories.** Move a story to the status you chose and it becomes
   a session with a drafted PRD. The questions Claude could not settle wait as
   cards on the session page. The story moves along in Plane as the work does.

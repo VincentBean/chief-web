@@ -11,8 +11,9 @@ is the kind of thing a code change fixes — and, when it is, writing a short
 That is where the automatic part stops. **Nothing here opens a pull request by
 itself.** The plan waits on the Sentry tab until you approve it (editing it
 first if you like) or reject it. You then tick the approved issues you want
-built, press **Create fix session**, and the whole batch becomes *one* ordinary
-build session with a generated PRD holding a story per issue. That session
+built and press **Create fix session**. Up to 10 issues of one repository become
+*one* ordinary build session with a generated PRD holding a story per issue; a
+larger or mixed selection is [split into several](#3-you-pick-a-batch). A session
 builds, opens **one** pull request for the batch, gets reviewed and answers its
 own review feedback like any other. When you merge it, every issue in the batch
 is marked **fixed** here and resolved in Sentry.
@@ -240,7 +241,7 @@ limit — cost no attempt at all. An hour of Sentry trouble must not turn real
 errors into `cannot_fix` rows, so it does not.
 
 The last five reasons are batch-wide. A session that could not be created costs
-every issue you ticked an attempt, and the four after it are the session's
+every issue in its batch an attempt, and the four after it are the session's
 outcome — which is the outcome of every issue it was fixing.
 
 ## From plan to pull request
@@ -269,24 +270,47 @@ proposed plan in full, under the issue it belongs to.
   and marks it for resolving in Sentry so the poller cannot fetch the same error
   back next tick and pay for another plan.
 
+To decide on several at once, tick them, or use **Select all**. The bar at the
+bottom then offers **Approve** and **Reject**, each with the number of issues it
+applies to:
+
+- **Approve** approves each plan as it is stored, without asking again. An issue
+  without a stored plan is not counted and stays where it is.
+- **Reject** asks once, with one optional reason that every issue gets.
+
+An issue whose plan you are editing cannot be ticked, and opening the editor on
+a ticked one unticks it, so an unsaved edit is never approved over. The issues
+are decided one after another. One that fails does not stop the rest: it is
+listed with its reason and stays ticked.
+
 Approving is not final until a session is created. An approved issue still
 shows its plan under **Approved**, with **Edit plan** (saved in place — the
 issue stays approved), **Back to review** (returns it to **Needs your
-decision**, plan and all) and **Reject**. Once an issue is `working`, none of
-these apply any more, and a rejection is final: there is no un-reject.
+decision**, plan and all) and **Reject**. Ticked issues can be sent back or
+rejected together there too. Once an issue is `working`, none of these apply any
+more, and a rejection is final: there is no un-reject.
 
 ### 3. You pick a batch
 
-The **Approved** section gives every row a checkbox and puts a **Create fix
-session** button above them. Tick between 1 and 10 issues — **all in the same
-repository**, because one session is one branch — and press it. The
-confirmation names the repository and lists the short ids about to be built.
+Tick any issues under **Approved**, from any repository and as many as you like,
+and press **Create fix session** in the bar at the bottom. One session is one
+branch, so chief-web splits the selection:
 
-**Create fix session for all** skips the ticking and sends every approved
-issue: one session per repository, and a repository with more than 10 approved
-issues gets several sessions of at most 10. The confirmation lists each session's
-issues before anything is created. The sessions are created one after another;
-if one fails, the ones already created stand and the rest of the issues stay
+- each repository gets its own session;
+- a repository with more than 10 ticked issues gets several, of at most 10 each.
+
+Twelve issues of one repository and three of another therefore become three
+sessions, of 10, 2 and 3 issues, each with its own pull request. The
+confirmation lists the repository and the short ids of every session before
+anything is created.
+
+The sessions are created one after another. If one cannot be created, the next
+is still tried; the failed one is listed with its reason and its issues stay
+ticked.
+
+**Create fix session for all**, at the top of the section, skips the ticking and
+splits every approved issue the same way. It stops at the first session that
+cannot be created: the ones before it stand, and the rest of the issues stay
 approved.
 
 ### 4. One session, one pull request
@@ -295,7 +319,7 @@ The batch becomes a single build session, and that session is where this flow
 differs from every other one in chief-web:
 
 - **There is no planning terminal.** You do not plan the PRD; chief-web writes
-  it. The generated PRD holds one story per issue, in the order you ticked them
+  it. The generated PRD holds one story per issue, in the order they are listed
   — read the report, fix the *root cause*, follow the approved plan, add or
   adjust a test, pass the project's quality checks — with the approved plan and
   the whole Sentry report (title, culprit, level, permalink, message, platform,
@@ -363,6 +387,10 @@ and it is also the reason the warning at the top of this page matters:
   text. Approving a plan narrows what gets attempted; it does not review a diff,
   and nothing about this flow makes reading the pull request optional.
 
+**[Merge all](interface.md#merge-all) covers these pull requests too**, because
+they are on `chief/` branches like any other. It asks for one confirmation for
+the whole repository, so read the Sentry ones before you press it.
+
 ## The Sentry tab
 
 **Sentry** in the sidebar (`g y`) lists every issue chief-web has ever tracked,
@@ -373,8 +401,8 @@ shell's stats poll and hidden at zero:
 
 | Panel | Rows |
 | --- | --- |
-| **Needs your decision** | `planned` — each with its proposed plan printed in full, **Edit plan**, **Approve** and **Reject** |
-| **Approved** | `approved` — each with a checkbox, its plan, **Edit plan**, **Back to review** and **Reject**, and **Create fix session** and **Create fix session for all** above them |
+| **Needs your decision** | `planned` — each with a checkbox, its proposed plan printed in full, **Edit plan**, **Approve** and **Reject**. For the ticked ones: **Approve** and **Reject** |
+| **Approved** | `approved` — each with a checkbox, its plan, **Edit plan**, **Back to review** and **Reject**. For the ticked ones: **Create fix session**, **Back to review** and **Reject**. Above them: **Create fix session for all** |
 | **Working** | `pending` and `working` — the ones chief-web is doing something about without you, badged with which of the two it is |
 | **Fixed** | `fixed`, badged `resolved in Sentry` once Sentry has been told |
 | **Cannot fix** | `cannot_fix`, each with its explanation printed underneath — including the reason, if you typed one, when you rejected a plan |
@@ -393,8 +421,8 @@ you just batched appear under **Working** with the session linked. If no token
 is configured the page says so and links to the settings panel, which is what
 tells "nothing is broken" apart from "this was never set up".
 
-The controls are the plan buttons and the batch checkboxes, and that is all.
-There is no retry and no force-fix, and an issue that has reached `working` or
+The controls are the plan buttons and the checkboxes with their bar, and that is
+all. There is no retry and no force-fix, and an issue that has reached `working` or
 been rejected is never offered for decision again.
 
 ## Untrusted error data

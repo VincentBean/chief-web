@@ -72,8 +72,14 @@ import {
   type SentrySync,
 } from './sentry/index.js';
 import { createPullRequestsRouter } from './routes/pull-requests.js';
+import { createRepositoryMergesRouter } from './routes/repository-merges.js';
 import { createRecurringTaskRunner } from './recurringtasks/index.js';
 import { createBrowserSavedLogins } from './repositories/index.js';
+import {
+  createRepositoryMergeJobs,
+  createRepositoryMergeService,
+  type RepositoryMergeJobs,
+} from './repositorymerge/index.js';
 import { createRecurringTasksRouter } from './routes/recurring-tasks.js';
 import { createRepositoriesRouter } from './routes/repositories.js';
 import { createRetryRouter } from './routes/retry.js';
@@ -92,7 +98,7 @@ import { createBrowserViewRoute } from './voice/browser-view.js';
 import { createStatsRouter } from './routes/stats.js';
 import { createTerminalsRouter } from './routes/terminals.js';
 import { createScheduler, type SessionScheduler } from './scheduler/index.js';
-import { createStackMergeService, createStackService } from './stack/index.js';
+import { createStackMergeService, createStackService, type StackMergeService } from './stack/index.js';
 import { createStacksRouter } from './routes/stacks.js';
 import {
   createSessionService,
@@ -332,6 +338,8 @@ export function createApp(
   api.post('/pull-requests/:repositoryId/:number/review', guard);
   // And so is fixing its merge conflicts from the page’s button.
   api.post('/pull-requests/:repositoryId/:number/conflict-fix', guard);
+  // Merge all has the same fixer resolve what conflicts on the way.
+  api.post('/pull-requests/:repositoryId/merge-all', guard);
 
   // Kept separately from `orchestrator` because `SessionContainers` is the
   // narrow two-method view a test may stub, while starting a feedback-run
@@ -606,7 +614,25 @@ export function createApp(
   // "Merge all in order" for a stack of sessions built one after another
   // (docs/sessions.md#merging-a-stack): it releases each pull request the
   // stacked way, through the same stack service, and merges it.
-  api.use(createStacksRouter(createStackMergeService(config, db, stack)));
+  const stackMerges: StackMergeService = createStackMergeService(config, db, stack, undefined, {
+    repositoryMergeRunning: (repositoryId) => repositoryMerges.running(repositoryId),
+  });
+  api.use(createStacksRouter(stackMerges));
+  // "Merge all" for a whole repository, conflicts included. It and a stack
+  // merge would merge the same pull requests, so each refuses to start while
+  // the other runs in that repository.
+  const repositoryMergePlans = createRepositoryMergeService(config, db);
+  const repositoryMerges: RepositoryMergeJobs = createRepositoryMergeJobs(
+    config,
+    db,
+    repositoryMergePlans,
+    stack,
+    prConflicts,
+    prConflictFixes,
+    undefined,
+    { stackMergeRunning: (repositoryId) => stackMerges.running(repositoryId) },
+  );
+  api.use(createRepositoryMergesRouter(repositoryMergePlans, repositoryMerges));
   // What the poller and the classifier above have made of every issue they
   // have seen (US-009). A read over the database, mounted here
   // rather than beside the settings router so it sits next to the pipeline it
