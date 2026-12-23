@@ -21,6 +21,8 @@ on the [Pull requests](interface.md#pull-requests) page. You do not have to wait
 for it, though. Every eligible pull request row on that page has a **Fix
 conflicts** button that starts the same run for that one pull request on demand
 — see [Fixing one pull request by hand](#fixing-one-pull-request-by-hand).
+**Merge all** starts it too, and then merges the result — see
+[When Merge all runs the fixer](#when-merge-all-runs-the-fixer).
 
 ## What is scanned
 
@@ -78,6 +80,44 @@ pull request now instead of waiting for the next tick:
   the same container, the same agent, the same checks and the same three
   attempts. So [What it means to let it push](#what-it-means-to-let-it-push)
   applies to it too.
+
+## When Merge all runs the fixer
+
+[**Merge all**](interface.md#merge-all) merges a repository's open `chief/` pull
+requests one after another. When GitHub says one is conflicted, it starts the
+same run as **Fix conflicts**, or joins the one already going, and waits for it.
+**It then merges the result without a human reading it.** Confirming the dialog
+is your approval for that, before the resolution exists.
+
+- **The fixer itself is unchanged.** The agent still only edits the conflicted
+  files, and chief-web does the git work and the merging. As with the button,
+  the automatic toggle and a standing failure are not consulted.
+- **GitHub is the only gate.** After a fix chief-web waits 15 seconds, so that
+  the checks of the new commit can register, and then merges once GitHub allows
+  it and no check is failing or still running. A repository without checks has
+  no gate at all.
+- **A fix that fails skips that pull request**, and everything that builds on
+  it, and the rest goes on. The fixer gets at most two turns per pull request in
+  one Merge all.
+- **A full server or an unknown mergeability is waited out**, for up to 30
+  minutes. A usage-limit hold is not: that pull request is skipped.
+- **Stop does not stop a running fix.** It finishes and pushes, and the pull
+  request stays open for you to read.
+
+This goes against the advice below to re-read a pull request the fixer touched
+before you merge it: Merge all leaves no moment to do that. You can still choose
+when to read:
+
+- **Before:** press **Fix conflicts** on the conflicted pull requests, read the
+  results, and press **Merge all** after that. Merging one pull request can make
+  the next one conflict, so this makes an unread resolution less likely but does
+  not rule it out.
+- **After:** the summary marks each pull request with *conflicts fixed by
+  Claude*. Read the merge commit on those. It is on your target branch by then,
+  so putting something right takes a new commit or a revert.
+
+Where an unread resolution is not acceptable, merge by hand or use
+[Merge all in order](sessions.md#merging-a-stack), which stops at a conflict.
 
 ## The two knobs
 
@@ -218,7 +258,9 @@ This is the part to think about before leaving the toggle on. In the tone of the
   pushed to a branch that already has an open pull request, so it goes straight
   onto a diff you may have already read, under a merge commit's message, where
   it is easy to miss. **Re-read a pull request the fixer touched before you
-  merge it.** The Pull requests page tells you which those are.
+  merge it.** The Pull requests page tells you which those are. **Merge all**
+  skips that step: it
+  [merges what the fixer pushed](#when-merge-all-runs-the-fixer) unread.
 - **The checks are mechanical, not semantic.** chief-web proves that no conflict
   marker survived and that git considers every path resolved. It does not build
   the branch, run your tests, or judge whether the resolution kept both sides'
@@ -247,4 +289,5 @@ This is the part to think about before leaving the toggle on. In the tone of the
 
 If any of that is more than you want to hand over, switch **Fix merge conflicts
 automatically** off. The rest of chief-web is unaffected — the scan simply stops
-happening, and a fix only runs when you press **Fix conflicts** yourself.
+happening, and a fix only runs when you ask for one: with **Fix conflicts**, on a
+voice call, or by confirming a **Merge all** that meets a conflict.
