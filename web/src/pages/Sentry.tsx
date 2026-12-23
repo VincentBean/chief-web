@@ -1,4 +1,4 @@
-import { type ReactNode, useCallback, useEffect, useRef, useState } from 'react';
+import { type ReactNode, useCallback, useEffect, useId, useRef, useState } from 'react';
 
 import {
   approveSentryPlan,
@@ -16,6 +16,7 @@ import {
   sessionPath,
   unapproveSentryPlan,
 } from '../api.ts';
+import { BulkBar, TickAll, TickRow, useBulkRun, useSelection } from '../bulk.tsx';
 import { ConfirmDialog } from '../ConfirmDialog.tsx';
 import { describeError, redirectIfUnauthorised, useAppData } from '../data.tsx';
 import { Icon } from '../Icon.tsx';
@@ -238,6 +239,21 @@ export function Sentry() {
               />
             );
           }
+          if (section.key === 'planned') {
+            return (
+              <PlannedSection
+                key={section.key}
+                section={section}
+                rows={rows}
+                onChanged={changed}
+                onDecided={replace}
+                onRunEnd={(message) => {
+                  if (message !== null) toast.ok(message);
+                  void refreshStats();
+                }}
+              />
+            );
+          }
           return (
             <Panel
               key={section.key}
@@ -248,19 +264,254 @@ export function Sentry() {
               {rows.length === 0 && <p className="muted">{section.empty}</p>}
               {rows.length > 0 && (
                 <ul className="rows rows--divided">
-                  {rows.map((issue) =>
-                    section.key === 'planned' ? (
-                      <PlanRow key={issue.id} issue={issue} onChanged={changed} />
-                    ) : (
-                      <IssueRow key={issue.id} issue={issue} showState={section.key === 'working'} />
-                    ),
-                  )}
+                  {rows.map((issue) => (
+                    <IssueRow key={issue.id} issue={issue} showState={section.key === 'working'} />
+                  ))}
                 </ul>
               )}
             </Panel>
           );
         })}
     </div>
+  );
+}
+
+/**
+ * Which rows of a section have their plan open in the editor.
+ *
+ * It is the section's state rather than the row's, because such a row may not
+ * be ticked: a bulk decision would go over, or lose, what is being typed. An id
+ * whose row left the section is forgotten, as the draft went with the row.
+ */
+interface EditingRows {
+  has(id: string): boolean;
+  set(id: string, on: boolean): void;
+}
+
+function useEditingRows(rows: readonly SentryIssue[]): EditingRows {
+  const [ids, setIds] = useState<readonly string[]>([]);
+  const open = ids.filter((id) => rows.some((row) => row.id === id));
+  // Adjusting state while rendering, as `useSelection` does.
+  if (open.length !== ids.length) setIds(open);
+
+  return {
+    has: (id) => open.includes(id),
+    set: (id, on) =>
+      setIds((current) => {
+        const others = current.filter((other) => other !== id);
+        return on ? [...others, id] : others;
+      }),
+  };
+}
+
+/** Whether there is a plan to approve as it is stored. */
+function hasPlan(issue: SentryIssue): boolean {
+  return issue.plan !== null && issue.plan.trim() !== '';
+}
+
+function countIssues(count: number): string {
+  return `${String(count)} ${count === 1 ? 'issue' : 'issues'}`;
+}
+
+/**
+ * The plans waiting on a decision, one by one or several at once (US-003).
+ *
+ * A bulk decision is the row's own request once per ticked issue. Every answer
+ * moves its row straight away, but the toast and the sidebar's count wait for
+ * the end of the run.
+ */
+function PlannedSection({
+  section,
+  rows,
+  onChanged,
+  onDecided,
+  onRunEnd,
+}: {
+  readonly section: (typeof SECTIONS)[number];
+  readonly rows: readonly SentryIssue[];
+  readonly onChanged: (issue: SentryIssue, message: string) => void;
+  /** One issue of a bulk run was decided. */
+  readonly onDecided: (issue: SentryIssue) => void;
+  /** A bulk run is over; the message is null when nothing in it succeeded. */
+  readonly onRunEnd: (message: string | null) => void;
+}) {
+  const editing = useEditingRows(rows);
+  const selection = useSelection(rows.filter((row) => !editing.has(row.id)).map((row) => row.id));
+  const bulk = useBulkRun(selection);
+  const [rejecting, setRejecting] = useState(false);
+
+  const ticked = rows.filter((row) => selection.has(row.id));
+  // A ticked issue without a plan can still be rejected.
+  const approvable = ticked.filter(hasPlan);
+
+  const decide = (
+    label: string,
+    done: string,
+    items: readonly SentryIssue[],
+    request: (issue: SentryIssue) => Promise<SentryIssue>,
+  ): void => {
+    void bulk
+      .run({
+        label,
+        items,
+        idsOf: (issue) => [issue.id],
+        nameOf: (issue) => issue.shortId,
+        action: async (issue) => onDecided(await request(issue)),
+      })
+      .then(({ succeeded, stopped }) => {
+        if (stopped) return;
+        onRunEnd(succeeded.length === 0 ? null : `${done} ${countIssues(succeeded.length)}.`);
+      });
+  };
+
+  return (
+    <Panel
+      title={section.title}
+      icon={section.icon}
+      meta={<span className="panel__meta muted">{String(rows.length)}</span>}
+    >
+      {rows.length === 0 && <p className="muted">{section.empty}</p>}
+      {rows.length > 0 && (
+        <>
+          <TickAll selection={selection} label="Select all" disabled={bulk.running} />
+          <ul className="rows rows--divided">
+            {rows.map((issue) => (
+              <PlanRow
+                key={issue.id}
+                issue={issue}
+                editing={editing.has(issue.id)}
+                onEditing={(on) => editing.set(issue.id, on)}
+                // The run may be about to decide any of them.
+                locked={bulk.running}
+                onChanged={onChanged}
+                select={
+                  <TickRow
+                    selection={selection}
+                    id={issue.id}
+                    label={`Select ${issue.shortId}`}
+                    disabled={bulk.running || editing.has(issue.id)}
+                  />
+                }
+              />
+            ))}
+          </ul>
+        </>
+      )}
+
+      <BulkBar selection={selection} bulk={bulk}>
+        <button
+          type="button"
+          className="button button--danger"
+          onClick={() => setRejecting(true)}
+          disabled={ticked.length === 0}
+        >
+          <Icon name="x" />
+          Reject ({String(ticked.length)})
+        </button>
+        <button
+          type="button"
+          className="button button--primary"
+          onClick={() => decide('Approving', 'Approved', approvable, (issue) => approveSentryPlan(issue.id))}
+          disabled={approvable.length === 0}
+        >
+          <Icon name="check" />
+          Approve ({String(approvable.length)})
+        </button>
+      </BulkBar>
+
+      <RejectDialog
+        open={rejecting}
+        issues={ticked}
+        onConfirm={(reason) => {
+          // Closed first: the bar behind it shows the progress.
+          setRejecting(false);
+          decide('Rejecting', 'Rejected', ticked, (issue) => rejectSentryPlan(issue.id, reason));
+        }}
+        onCancel={() => setRejecting(false)}
+      />
+    </Panel>
+  );
+}
+
+/**
+ * Confirms rejecting one plan or several, with one optional reason that every
+ * issue gets.
+ */
+function RejectDialog({
+  open,
+  issues,
+  busy = false,
+  onConfirm,
+  onCancel,
+}: {
+  readonly open: boolean;
+  readonly issues: readonly SentryIssue[];
+  readonly busy?: boolean;
+  /** The reason is undefined when none was given. */
+  readonly onConfirm: (reason: string | undefined) => void;
+  readonly onCancel: () => void;
+}) {
+  const reasonId = useId();
+  const [reason, setReason] = useState('');
+  const [wasOpen, setWasOpen] = useState(open);
+  // Every opening starts with an empty reason.
+  if (open !== wasOpen) {
+    setWasOpen(open);
+    if (open) setReason('');
+  }
+
+  const text = reason.trim();
+  const tooLong = text.length > MAX_SENTRY_PLAN_CHARS;
+  const several = issues.length > 1;
+  const names = issues.map((issue) => issue.shortId).join(', ');
+
+  return (
+    <ConfirmDialog
+      open={open}
+      title={several ? `Reject the plans for ${countIssues(issues.length)}?` : `Reject the plan for ${names}?`}
+      confirmLabel={several ? `Reject ${String(issues.length)} plans` : 'Reject plan'}
+      busyLabel="Rejecting…"
+      busy={busy}
+      confirmDisabled={issues.length === 0 || tooLong}
+      danger
+      onConfirm={() => onConfirm(text === '' ? undefined : text)}
+      onCancel={onCancel}
+    >
+      {several ? (
+        <>
+          <p>
+            The issues move to <strong>Cannot fix</strong>, and chief-web also resolves them in Sentry so the poller does not
+            bring them back and propose the same plans again.
+          </p>
+          <p className="row__meta mono">{names}</p>
+        </>
+      ) : (
+        <p>
+          The issue moves to <strong>Cannot fix</strong>, and chief-web also resolves it in Sentry so the poller does not bring it
+          back and propose the same plan again.
+        </p>
+      )}
+      <div className="field">
+        <label className="field__label" htmlFor={reasonId}>
+          Reason (optional)
+        </label>
+        <textarea
+          id={reasonId}
+          className="field__input field__textarea"
+          value={reason}
+          onChange={(event) => setReason(event.target.value)}
+          rows={4}
+          placeholder="The stack trace is in a vendored file we do not own."
+        />
+        <p className="field__hint">
+          {tooLong
+            ? `A reason can be at most ${MAX_SENTRY_PLAN_CHARS.toLocaleString()} characters.`
+            : several
+              ? 'Kept as the explanation of every one of these issues when given.'
+              : 'Kept as the issue’s explanation when given.'}
+        </p>
+      </div>
+    </ConfirmDialog>
   );
 }
 
@@ -295,6 +546,7 @@ function ApprovedSection({
   readonly onChanged: (issue: SentryIssue, message: string) => void;
   readonly onStarted: (sessions: readonly SentryFixSession[], count: number) => void;
 }) {
+  const editing = useEditingRows(rows);
   const [ticked, setTicked] = useState<readonly string[]>([]);
   const [confirming, setConfirming] = useState<'selected' | 'all' | null>(null);
   const [busy, setBusy] = useState(false);
@@ -395,6 +647,8 @@ function ApprovedSection({
               <PlanRow
                 key={issue.id}
                 issue={issue}
+                editing={editing.has(issue.id)}
+                onEditing={(on) => editing.set(issue.id, on)}
                 // The session is built from the plans as they stand when it is
                 // created, so nothing on a row may change while that happens.
                 locked={busy}
@@ -500,31 +754,35 @@ function batchesByRepository(rows: readonly SentryIssue[]): string[][] {
  * everything that can still be done to it (US-008): edit it, approve it, send
  * an approved one back for review, or reject it.
  *
- * The state is the row's own: two rows being edited at once is normal — a plan
- * is read, half-rewritten, left alone while the next one is read — and a
- * failure belongs beside the button that caused it rather than at the top of
+ * The state is the row's own, except for whether it is being edited, which its
+ * section needs to know. Two rows being edited at once is normal — a plan is
+ * read, half-rewritten, left alone while the next one is read — and a failure
+ * belongs beside the button that caused it rather than at the top of
  * the page. Nothing is optimistic: the row only moves when the server has said
  * it moved, so a refused decision leaves the plan, the edit and the buttons
  * exactly as they were.
  */
 function PlanRow({
   issue,
+  editing,
+  onEditing,
   select,
   locked = false,
   onChanged,
 }: {
   readonly issue: SentryIssue;
-  /** The batch checkbox, on approved rows. */
+  /** Whether the plan is open in the editor. */
+  readonly editing: boolean;
+  readonly onEditing: (on: boolean) => void;
+  /** The row's checkbox. */
   readonly select?: ReactNode;
-  /** Every button off, while a session is being created from the batch. */
+  /** Every button off, while the ticked rows are being acted on. */
   readonly locked?: boolean;
   readonly onChanged: (issue: SentryIssue, message: string) => void;
 }) {
   const approved = issue.status === 'approved';
-  const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(issue.plan ?? '');
   const [rejecting, setRejecting] = useState(false);
-  const [reason, setReason] = useState('');
   const [busy, setBusy] = useState<'approve' | 'save' | 'unapprove' | 'reject' | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -543,7 +801,7 @@ function PlanRow({
     work
       .then((updated) => {
         setRejecting(false);
-        setEditing(false);
+        onEditing(false);
         onChanged(updated, message);
       })
       .catch((cause: unknown) => {
@@ -566,7 +824,7 @@ function PlanRow({
   const save = (): void => {
     if (emptyEdit || tooLong) return;
     if (submission === undefined) {
-      setEditing(false);
+      onEditing(false);
       return;
     }
     settle(saveSentryPlan(issue.id, submission), 'save', `Saved the plan for ${issue.shortId}.`);
@@ -576,13 +834,8 @@ function PlanRow({
     settle(unapproveSentryPlan(issue.id), 'unapprove', `Moved ${issue.shortId} back to Needs your decision.`);
   };
 
-  const reject = (): void => {
-    const text = reason.trim();
-    settle(
-      rejectSentryPlan(issue.id, text === '' ? undefined : text),
-      'reject',
-      `Rejected the plan for ${issue.shortId}.`,
-    );
+  const reject = (reason: string | undefined): void => {
+    settle(rejectSentryPlan(issue.id, reason), 'reject', `Rejected the plan for ${issue.shortId}.`);
   };
 
   return (
@@ -625,7 +878,7 @@ function PlanRow({
           className="button button--quiet"
           onClick={() => {
             setDraft(issue.plan ?? '');
-            setEditing(!editing);
+            onEditing(!editing);
           }}
           disabled={disabled}
         >
@@ -641,10 +894,7 @@ function PlanRow({
         <button
           type="button"
           className="button button--danger"
-          onClick={() => {
-            setReason('');
-            setRejecting(true);
-          }}
+          onClick={() => setRejecting(true)}
           disabled={disabled}
         >
           <Icon name="x" />
@@ -675,40 +925,13 @@ function PlanRow({
         )}
       </div>
 
-      <ConfirmDialog
+      <RejectDialog
         open={rejecting}
-        title={`Reject the plan for ${issue.shortId}?`}
-        confirmLabel="Reject plan"
-        busyLabel="Rejecting…"
+        issues={[issue]}
         busy={busy === 'reject'}
-        confirmDisabled={reason.trim().length > MAX_SENTRY_PLAN_CHARS}
-        danger
         onConfirm={reject}
         onCancel={() => setRejecting(false)}
-      >
-        <p>
-          The issue moves to <strong>Cannot fix</strong>, and chief-web also resolves it in Sentry so the poller does not bring it
-          back and propose the same plan again.
-        </p>
-        <div className="field">
-          <label className="field__label" htmlFor={`reject-reason-${issue.id}`}>
-            Reason (optional)
-          </label>
-          <textarea
-            id={`reject-reason-${issue.id}`}
-            className="field__input field__textarea"
-            value={reason}
-            onChange={(event) => setReason(event.target.value)}
-            rows={4}
-            placeholder="The stack trace is in a vendored file we do not own."
-          />
-          <p className="field__hint">
-            {reason.trim().length > MAX_SENTRY_PLAN_CHARS
-              ? `A reason can be at most ${MAX_SENTRY_PLAN_CHARS.toLocaleString()} characters.`
-              : 'Kept as the issue’s explanation when given.'}
-          </p>
-        </div>
-      </ConfirmDialog>
+      />
     </IssueRow>
   );
 }
