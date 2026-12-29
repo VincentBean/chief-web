@@ -5,6 +5,7 @@ import type { Database } from '../db/index.js';
 import { respondWithFailure } from '../routes/sessions.js';
 import { getTestInRunningApp } from '../settings/index.js';
 import { backToPlanningAgentSession } from './back-to-planning.js';
+import { AgentCreations } from './creations.js';
 import { matchRemote } from './match.js';
 import { requireAgentToken } from './middleware.js';
 import { type AgentSessionDeps, createAgentSession, readAgentSession, sessionUrl } from './sessions.js';
@@ -33,6 +34,8 @@ export function createAgentRouter(
   deps: AgentRouterDeps,
 ): Router {
   const router = Router();
+  // Creates answer before their setup is done; this follows the rest of it.
+  const creations = new AgentCreations();
 
   router.use(requireAgentToken(db, attempts));
 
@@ -77,11 +80,11 @@ export function createAgentRouter(
   router.post(
     '/sessions',
     (req, res, next) => deps.claudeGuard()(req, res, next),
-    createAgentSession(db, deps),
+    createAgentSession(db, deps, creations),
   );
 
   // A session's status and where to review it (US-007).
-  router.get('/sessions/:id', readAgentSession(db, deps));
+  router.get('/sessions/:id', readAgentSession(db, deps, creations));
 
   // Mark ready and start (or queue) the build (extend-api US-001). A build
   // runs `claude`, so this sits behind the same guard as creating one.

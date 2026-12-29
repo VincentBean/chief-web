@@ -317,7 +317,7 @@ curl -sS -X POST "$CHIEF_WEB_URL/api/agent/sessions" \
 | `start` | no | Boolean, default `false`. `true` starts the session once it is created, exactly as [`POST …/start`](#post-apiagentsessionsidstart) would. |
 | `parentSessionId` | no | The id of a session of the same repository to [build after](sessions.md#building-after-another-session): it starts once that one is built, from its branch, and its pull request stays a draft until that one is merged. `null` or absent builds on its own. |
 
-`201`:
+`202`, as soon as the session row exists:
 
 ```json
 {
@@ -330,53 +330,67 @@ curl -sS -X POST "$CHIEF_WEB_URL/api/agent/sessions" \
     "maxParallelStories": 3,
     "parentSessionId": null
   },
-  "setup": { "ok": true, "message": "…" },
-  "prdWritten": true,
+  "setup": { "state": "running", "message": null },
+  "prdWritten": false,
   "url": "https://chief.example.com/sessions/a83d…"
 }
 ```
 
-`setup.ok` is `false` when the clone failed; `setup.message` then carries
-git's reason, the session still exists, and the PRD is written on the next
-successful **Retry setup**. `prdWritten` is `true` only when the PRD is already
-in the clone. `url` starts with `PUBLIC_URL` when that is set, otherwise with
-the address the request came in on.
+The session exists from this answer on, but its setup has only begun: the
+container, the clone and writing the PRD into it run after the response, and
+so does the start when you sent `"start": true` (the response then also has
+`"start": { "state": "running" }`). Follow them with
+[`GET /api/agent/sessions/:id`](#get-apiagentsessionsid) until `setup.state` is
+no longer `"running"` and, with a start, `start.state` is `"done"`. Setup
+usually takes under a minute, more on a busy host. `url` starts with
+`PUBLIC_URL` when that is set, otherwise with the address the request came in
+on.
 
-With `"start": true` the response is still `201` with the same fields, plus a
-`start` object saying how the start went, and `session` shows the status after
-it (`ready` or `building`):
+The create used to answer only once all of that was done (`201`, with
+`setup.ok` and the start's outcome in the body). On a busy host that took more
+than a minute, longer than a reverse proxy waits by default, so the caller got
+a `504` for a session that had been created. Never resend a create that timed
+out: the session most likely exists, and a resend answers
+`session_name_taken`.
 
-```json
-{
-  "session": { "id": "a83d…", "name": "csv-export", "status": "building", "branch": "chief/csv-export", "scheduledStartAt": null, "maxParallelStories": 3 },
-  "setup": { "ok": true, "message": "…" },
-  "prdWritten": true,
-  "start": {
+How the setup and the start end is read back with `GET`:
+
+- `setup.state` `"failed"`: the clone failed (most often because
+  `chief/<name>` already exists on `origin`); `setup.message` carries git's
+  reason, the session stays **pending**, and the PRD is written on the next
+  successful **Retry setup**.
+- `setup.state` `"ok"`, `prdWritten` `false`: the clone worked but the PRD could
+  not be written into it; **Retry setup** writes it.
+- `start`, with `"start": true`, once it is `"done"`:
+
+  ```json
+  {
+    "state": "done",
     "ok": true,
     "outcome": "started",
     "queued": false,
     "queuePosition": null,
     "message": "\"csv-export\" is building."
-  },
-  "url": "https://chief.example.com/sessions/a83d…"
-}
-```
+  }
+  ```
 
-`start.outcome` is `"started"`, `"queued"` (with `queuePosition`),
-`"scheduled"` or `"waiting_for_parent"` (with `waitingForParent`), with the same
-meaning as for [`POST …/start`](#post-apiagentsessionsidstart). When the session cannot be
-started, the session is still created and the status is still `201`, but
-`start` is `{ "ok": false, "error", "message" }`:
+  `outcome` is `"started"`, `"queued"` (with `queuePosition`), `"scheduled"` or
+  `"waiting_for_parent"` (with `waitingForParent`), with the same meaning as for
+  [`POST …/start`](#post-apiagentsessionsidstart). When the session could not be
+  started, it still exists, and `start` is
+  `{ "state": "done", "ok": false, "error", "message" }`:
 
-- `setup_failed` — setup did not finish or the PRD was not written into the
-  clone. The session stays **pending**; fix the cause and click **Retry setup**,
-  then **Mark ready**.
-- any other code from [`POST …/start`](#post-apiagentsessionsidstart) — the
-  start step itself failed. The session may already be `ready`; the session
-  page shows what is left to do (usually **Start build**).
+  - `setup_failed`: setup did not finish or the PRD was not written into the
+    clone. The session stays **pending**; fix the cause and click **Retry
+    setup**, then **Mark ready**.
+  - any other code from [`POST …/start`](#post-apiagentsessionsidstart): the
+    start step itself failed. The session may already be `ready`; the session
+    page shows what is left to do (usually **Start build**).
 
 Without `start`, or with `"start": false`, there is no `start` key and the
-session is `pending`.
+session stays `pending`.
+
+These are the refusals. They all come before the session row is written:
 
 | Status | `error` | When |
 | --- | --- | --- |
@@ -423,9 +437,22 @@ curl -sS "$CHIEF_WEB_URL/api/agent/sessions/a83d…" \
     "waitingForParent": false,
     "draftHeldForParent": false
   },
+  "setup": { "state": "ok", "message": null },
+  "prdWritten": true,
   "url": "https://chief.example.com/sessions/a83d…"
 }
 ```
+
+`setup.state` is `"running"` while the session is being set up (right after a
+create, or during a **Retry setup**), `"failed"` when a pending session's setup
+did not work, with the reason in `message`, and `"ok"` otherwise. A pending
+session that still holds the PRD it was created with but has no setup running,
+because chief-web restarted while it cloned, also counts as `"failed"`: use
+**Retry setup**. `prdWritten` is `true` once that PRD is in the clone. After a
+create with `"start": true`, `start` says how the start went, as described
+under [`POST /api/agent/sessions`](#post-apiagentsessions). chief-web keeps that
+in memory, so it is missing after a restart; `status`, `queued` and
+`waitingForParent` still say where the session stands.
 
 `status` is one of the [session states](sessions.md#session-states).
 `setupError` is the session's last error — a failed setup, but also a later

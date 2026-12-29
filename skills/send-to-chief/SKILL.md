@@ -347,8 +347,9 @@ add them with `--argjson` / `--arg` only when the operator asked, or for a chain
 #### Sending a chain
 
 Send the sessions **one at a time, in order**, each with the previous one's `session.id` from its
-`201` response as `parentSessionId`. Wait for each response before sending the next; stop the
-chain at the first one that fails, and tell the operator which were created. Build each body
+`202` response as `parentSessionId`. Wait for each one's setup to finish
+([Waiting for setup](#waiting-for-setup)) before sending the next; stop the chain at the first one
+whose create or setup fails, and tell the operator which were created. Build each body
 with one extra argument, `PARENT` (empty for the first session):
 
 ```bash
@@ -376,8 +377,8 @@ What the status means:
 
 | Status | Body | What to do |
 | --- | --- | --- |
-| 201 | `{ "session": { "id", "name", "status", "branch", "scheduledStartAt", "maxParallelStories", "parentSessionId" }, "setup": { "ok", "message" }, "prdWritten", "url" }`, plus `"start"` when you sent `start: true` | The session was created — even when `start.ok` is `false`. Go to step 6; never send the create again. An older chief-web sends no `parentSessionId`: it ignored the parent, so tell the operator the session builds on its own. |
-| 201 `start` | `{ "ok": true, "outcome": "started" \| "queued" \| "scheduled" \| "waiting_for_parent", "queued", "queuePosition", "message", "waitingForParent"? }` or `{ "ok": false, "error", "message" }` | Only present with `start: true`. The start never changes the HTTP status; read `start.ok` and `start.outcome` in step 6. On a successful start, `session.status` is already `building` or `ready`. |
+| 202 | `{ "session": { "id", "name", "status", "branch", "scheduledStartAt", "maxParallelStories", "parentSessionId" }, "setup": { "state": "running" }, "prdWritten": false, "url" }`, plus `"start": { "state": "running" }` when you sent `start: true` | The session was **created**; its clone, the PRD and the start you asked for are still running. Keep `session.id` and go to [Waiting for setup](#waiting-for-setup); never send the create again. |
+| 201 | `{ "session", "setup": { "ok", "message" }, "prdWritten", "url", "start"? }` | An **older chief-web**, which answers only once setup is done. The session was created; read `setup.ok` as `setup.state` `"ok"` or `"failed"` (with `setup.message`) and `start` as below, and go to step 6. Never send the create again. When it has no `session.parentSessionId`, it ignored the parent: tell the operator the session builds on its own. |
 | 400 `invalid_start` | `{ "error", "message" }` | Nothing was created: `start` was not a JSON boolean. Rebuild `body.json` with `--argjson start true` or `--argjson start false` (never `--arg`) and send again. |
 | 400 `invalid_prd` | `{ "error", "errors": [{ "line", "message" }] }` (or a single `message`) | Nothing was created. Each `line` is a 1-based line of `prd.md`; fix exactly those problems (missing `- [ ]` criteria, a duplicated id, a bad priority or status), rebuild `body.json` and send again. Tell the operator what you fixed; if the fix changed the stories, confirm again first. |
 | 400 `invalid_session_name`, `invalid_base_branch`, `invalid_pr_target_branch`, `invalid_scheduled_start` | `{ "error", "message" }` | Nothing was created. Fix that field (quote `message`), confirm the new value with the operator, and send again. |
@@ -386,7 +387,40 @@ What the status means:
 | 404 `repository_not_found` | | The repository was removed in chief-web since step 2; start over from step 2. |
 | 409 `session_name_taken` | `{ "error", "message" }` | That repository already has a session with this name. Propose a new name (e.g. append `-2` or a more specific word), get the operator's yes, and send again. |
 | 409 `claude_not_authenticated` | `{ "error", "message" }` | chief-web has no working Claude login. The operator must sign in under **Settings → Claude Code** in chief-web; then send again. |
-| 5xx or no response | | Show the status and `message`; do not retry more than once. |
+| 502, 504 or no response | | **Do not send the create again**: an older chief-web may have created the session behind a proxy that gave up waiting, and a resend answers `session_name_taken` or makes a second one. Tell the operator to look for the session on chief-web's dashboard. |
+| other 5xx | | Show the status and `message`; do not retry more than once. |
+
+#### Waiting for setup
+
+After a `202`, read the session back until its setup (and the start, if you asked for one) is
+done. Setup clones the repository and usually takes under a minute, but can take a few on a busy
+chief-web. This waits up to about 100 seconds; when it prints `"setup": { "state": "running" }`
+or `"start": { "state": "running" }`, tell the operator it is still setting up and run it again,
+up to 10 minutes in all:
+
+```bash
+set -a; [ -f .env ] && . ./.env; set +a
+TMP=/tmp/tmp.XXXXXX        # the directory from step 3
+SESSION_ID='<session.id from the 202 response>'
+for i in $(seq 1 20); do
+  curl -sS "${CHIEF_WEB_URL%/}/api/agent/sessions/$SESSION_ID" \
+    -H "Authorization: Bearer $CHIEF_WEB_API_TOKEN" > "$TMP/session.json"
+  jq -e '.setup.state != "running" and (.start.state // "done") != "running"' "$TMP/session.json" > /dev/null && break
+  sleep 5
+done
+jq '{session: {id: .session.id, status: .session.status, queuePosition: .session.queuePosition}, setup, prdWritten, start, url}' "$TMP/session.json"
+```
+
+The last read is what step 6 reports from:
+
+| Field | Meaning |
+| --- | --- |
+| `setup` | `{ "state": "ok" \| "failed" \| "running", "message" }`. `failed` carries the reason in `message` (git's, e.g. that `chief/<name>` already exists on origin). |
+| `prdWritten` | `true` once the PRD is in the session's clone. |
+| `start` | Only when you sent `start: true`. `{ "state": "done", "ok": true, "outcome": "started" \| "queued" \| "scheduled" \| "waiting_for_parent", "queued", "queuePosition", "message", "waitingForParent"? }` or `{ "state": "done", "ok": false, "error", "message" }`. It can be missing after chief-web restarted; then report from `session.status`, `queued` and `waitingForParent` instead. |
+
+A `404 session_not_found` here means the session was deleted in chief-web meanwhile; say so and
+stop.
 
 ## Step 6: Report back
 
@@ -394,12 +428,14 @@ Tell the operator:
 
 - The session **URL** from the response (`url`), as a link.
 - Whether it is building, from the `start` object (table below).
-- If `setup.ok` is `false`: setup failed and the PRD was kept on the session; quote
+- If `setup.state` is `"failed"`: setup failed and the PRD was kept on the session; quote
   `setup.message` (git's message, e.g. that the branch `chief/<name>` already exists on
   origin). Once they fix the cause and click **Retry setup** in chief-web, the PRD is written
   into the clone.
-- If `setup.ok` is `true` but `prdWritten` is `false`, say the PRD could not be written into
+- If `setup.state` is `"ok"` but `prdWritten` is `false`, say the PRD could not be written into
   the workspace and that **Retry setup** in chief-web writes it.
+- If `setup.state` is still `"running"` after 10 minutes, say the session exists but its setup
+  has not finished, and that its page in chief-web shows how it ends.
 
 What the `start` object means, and whether the operator has to do anything in chief-web:
 
@@ -596,7 +632,7 @@ curl -sS "${CHIEF_WEB_URL%/}/api/agent/sessions/$SESSION_ID" \
 
 | Status | Body | Tell the operator |
 | --- | --- | --- |
-| 200 | `{ "session": { "id", "name", "status", "branch", "setupError", "scheduledStartAt", "pullRequestUrl", "maxParallelStories", "queued", "queuePosition", "parent", "waitingForParent", "draftHeldForParent" }, "url" }` | Its `status` in words (`pending` — waiting to be started; `ready` — started, or starting at `scheduledStartAt`; `building` — building; `waiting` — held by Claude's usage limit; `deciding` — the build asks the operator a question in chief-web; then finished or failed). When `waitingForParent` is `true`, it waits for `parent.name` to be built; otherwise, when `queued` is `true`, it is number `queuePosition` in the build queue. When `draftHeldForParent` is `true`, its pull request stays a draft until `parent.name` is merged. Quote `setupError` when set, and link `pullRequestUrl` once there is one. |
+| 200 | `{ "session": { "id", "name", "status", "branch", "setupError", "scheduledStartAt", "pullRequestUrl", "maxParallelStories", "queued", "queuePosition", "parent", "waitingForParent", "draftHeldForParent" }, "setup": { "state", "message" }, "prdWritten", "start"?, "url" }` | While `setup.state` is `"running"`, it is still being set up. Otherwise, its `status` in words (`pending` — waiting to be started; `ready` — started, or starting at `scheduledStartAt`; `building` — building; `waiting` — held by Claude's usage limit; `deciding` — the build asks the operator a question in chief-web; then finished or failed). When `waitingForParent` is `true`, it waits for `parent.name` to be built; otherwise, when `queued` is `true`, it is number `queuePosition` in the build queue. When `draftHeldForParent` is `true`, its pull request stays a draft until `parent.name` is merged. Quote `setupError` when set, and link `pullRequestUrl` once there is one. |
 | 400 | | Not returned: this call takes no body or query. |
 | 401 `unauthorized` | `{ "error", "message" }` | As in step 2. |
 | 404 `session_not_found` | `{ "error", "message" }` | As in [Start](#start). |

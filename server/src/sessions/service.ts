@@ -455,6 +455,16 @@ export class SessionService {
    * something the operator has to read, not a 500.
    */
   async create(request: CreateSessionRequest): Promise<SessionSetupView> {
+    const session = this.register(request);
+    return this.setup(session.id);
+  }
+
+  /**
+   * The first half of `create`: every check that can refuse the request, then
+   * the `pending` row. Nothing is cloned yet; `setup(id)` does that. The agent
+   * API answers between the two, so a slow clone never holds its request open.
+   */
+  register(request: CreateSessionRequest): Session {
     const repository = getRepository(this.db, request.repositoryId);
     if (repository === null) {
       throw new SessionError(400, 'repository_not_found', 'No such repository.');
@@ -532,7 +542,12 @@ export class SessionService {
       ...(session.parentSessionId === null ? {} : { parent: session.parentSessionId }),
     });
 
-    return this.setup(session.id);
+    return session;
+  }
+
+  /** Whether a setup (a create's clone or a **Retry setup**) is running for the session now. */
+  isSettingUp(id: string): boolean {
+    return this.running.has(id);
   }
 
   /**

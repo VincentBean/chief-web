@@ -64,12 +64,15 @@ interface CreateBody {
     branch: string;
     scheduledStartAt: string | null;
     maxParallelStories: number;
+    parentSessionId?: string | null;
+    setupError?: string | null;
   };
-  setup: { ok: boolean; message: string };
+  setup: { state: 'running' | 'ok' | 'failed'; message: string | null };
   prdWritten: boolean;
   url: string;
   start?: {
-    ok: boolean;
+    state: 'running' | 'done';
+    ok?: boolean;
     outcome?: string;
     queued?: boolean;
     queuePosition?: number | null;
@@ -86,6 +89,9 @@ let gitExit: Record<string, Partial<ExecOutput>> = {};
 /** Whether the fake clone gets a `.git`; without one a build refuses to start. */
 let cloneHasGit = true;
 
+/** While set, the fake clone step waits for it, to look at a create mid-setup. */
+let cloneGate: Promise<void> | null = null;
+
 describe('POST /api/agent/sessions', () => {
   let baseUrl: string;
   let config: Config;
@@ -96,13 +102,37 @@ describe('POST /api/agent/sessions', () => {
   let server: http.Server;
   let token: string;
 
-  const create = async (overrides: Record<string, unknown> = {}): Promise<{ status: number; body: CreateBody }> => {
+  const read = async (id: string): Promise<CreateBody> => {
+    const response = await fetch(`${baseUrl}/api/agent/sessions/${id}`, {
+      headers: { authorization: `Bearer ${token}` },
+    });
+    assert.equal(response.status, 200);
+    return (await response.json()) as CreateBody;
+  };
+
+  /**
+   * Posts a create and, when it is accepted, follows it with GET until its
+   * setup and start are done — what the skill does. `accepted` is the POST's
+   * own answer, `body` the session as it stands afterwards (or the refusal).
+   */
+  const create = async (
+    overrides: Record<string, unknown> = {},
+  ): Promise<{ status: number; accepted: CreateBody; body: CreateBody }> => {
     const response = await fetch(`${baseUrl}/api/agent/sessions`, {
       method: 'POST',
       headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
       body: JSON.stringify({ repositoryId: repository.id, name: 'add-login', prd: PRD, ...overrides }),
     });
-    return { status: response.status, body: (await response.json()) as CreateBody };
+    const accepted = (await response.json()) as CreateBody;
+    if (response.status !== 202) return { status: response.status, accepted, body: accepted };
+    for (let attempt = 0; attempt < 200; attempt += 1) {
+      const body = await read(accepted.session.id);
+      if (body.setup.state !== 'running' && body.start?.state !== 'running') {
+        return { status: response.status, accepted, body };
+      }
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    throw new Error('the create never settled');
   };
 
   const prdOnDisk = (id: string, name = 'add-login'): string | null => {
@@ -187,13 +217,16 @@ describe('POST /api/agent/sessions', () => {
               : script === setupScript('clone')
                 ? 'clone'
                 : 'branch';
-          return Promise.resolve({
+          const answer: ExecOutput = {
             exitCode: step === 'check-branch' ? 2 : 0,
             stdout: '',
             stderr: '',
             timedOut: false,
             ...gitExit[step],
-          });
+          };
+          return step === 'clone' && cloneGate !== null
+            ? cloneGate.then(() => answer)
+            : Promise.resolve(answer);
         },
       },
     });
@@ -227,17 +260,67 @@ describe('POST /api/agent/sessions', () => {
     }
   });
 
-  it('creates a pending session and writes the PRD into its clone', async () => {
-    const { status, body } = await create();
+  it('answers 202 at once, before the setup has run', async () => {
+    let releaseClone: () => void = () => undefined;
+    gitExit.clone = { exitCode: 0 };
+    cloneGate = new Promise<void>((resolve) => {
+      releaseClone = resolve;
+    });
+    try {
+      const response = await fetch(`${baseUrl}/api/agent/sessions`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ repositoryId: repository.id, name: 'add-login', prd: PRD, start: true }),
+      });
+      const accepted = (await response.json()) as CreateBody;
 
-    assert.equal(status, 201);
+      assert.equal(response.status, 202);
+      assert.deepEqual(accepted.session, {
+        id: accepted.session.id,
+        name: 'add-login',
+        status: 'pending',
+        branch: 'chief/add-login',
+        scheduledStartAt: null,
+        maxParallelStories: 3,
+        parentSessionId: null,
+      });
+      assert.deepEqual(accepted.setup, { state: 'running', message: null });
+      assert.equal(accepted.prdWritten, false);
+      assert.deepEqual(accepted.start, { state: 'running' });
+      assert.equal(accepted.url, `${baseUrl}/sessions/${accepted.session.id}`);
+
+      const during = await read(accepted.session.id);
+      assert.deepEqual(during.setup, { state: 'running', message: null });
+      assert.equal(during.prdWritten, false);
+      assert.deepEqual(during.start, { state: 'running' });
+
+      releaseClone();
+      for (let attempt = 0; attempt < 200; attempt += 1) {
+        const settled = await read(accepted.session.id);
+        if (settled.start?.state === 'done') {
+          assert.equal(settled.start.ok, true);
+          return;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      assert.fail('the create never settled');
+    } finally {
+      releaseClone();
+      cloneGate = null;
+    }
+  });
+
+  it('creates a pending session and writes the PRD into its clone', async () => {
+    const { status, accepted, body } = await create();
+
+    assert.equal(status, 202);
+    assert.deepEqual(Object.keys(accepted).sort(), ['prdWritten', 'session', 'setup', 'url']);
     assert.equal(body.session.name, 'add-login');
     assert.equal(body.session.status, 'pending');
     assert.equal(body.session.branch, 'chief/add-login');
     assert.equal(body.session.scheduledStartAt, null);
-    assert.deepEqual(Object.keys(body).sort(), ['prdWritten', 'session', 'setup', 'url']);
-    assert.equal(body.setup.ok, true);
-    assert.equal(typeof body.setup.message, 'string');
+    assert.equal(body.start, undefined);
+    assert.deepEqual(body.setup, { state: 'ok', message: null });
     assert.equal(body.prdWritten, true);
     assert.equal(body.url, `${baseUrl}/sessions/${body.session.id}`);
 
@@ -248,23 +331,25 @@ describe('POST /api/agent/sessions', () => {
   });
 
   it('stays pending with start: false, exactly as without it', async () => {
-    const { status, body } = await create({ start: false });
+    const { status, accepted, body } = await create({ start: false });
 
-    assert.equal(status, 201);
+    assert.equal(status, 202);
     assert.equal(body.session.status, 'pending');
-    assert.deepEqual(Object.keys(body).sort(), ['prdWritten', 'session', 'setup', 'url']);
+    assert.deepEqual(Object.keys(accepted).sort(), ['prdWritten', 'session', 'setup', 'url']);
+    assert.equal(body.start, undefined);
     assert.equal(getSession(db, body.session.id)?.status, 'pending');
   });
 
   it('creates and starts the build with start: true', async () => {
     const { status, body } = await create({ start: true });
 
-    assert.equal(status, 201);
-    assert.equal(body.setup.ok, true);
+    assert.equal(status, 202);
+    assert.equal(body.setup.state, 'ok');
     assert.equal(body.prdWritten, true);
     assert.equal(body.url, `${baseUrl}/sessions/${body.session.id}`);
     assert.equal(body.session.status, 'building');
     assert.deepEqual(body.start && { ...body.start, message: '' }, {
+      state: 'done',
       ok: true,
       outcome: 'started',
       queued: false,
@@ -288,7 +373,7 @@ describe('POST /api/agent/sessions', () => {
 
     const { status, body } = await create({ start: true });
 
-    assert.equal(status, 201);
+    assert.equal(status, 202);
     assert.equal(body.start?.ok, true);
     assert.equal(body.start?.outcome, 'queued');
     assert.equal(body.start?.queued, true);
@@ -302,7 +387,7 @@ describe('POST /api/agent/sessions', () => {
 
     const { status, body } = await create({ start: true, scheduledStartAt: later });
 
-    assert.equal(status, 201);
+    assert.equal(status, 202);
     assert.equal(body.start?.ok, true);
     assert.equal(body.start?.outcome, 'scheduled');
     assert.equal(body.start?.queued, false);
@@ -317,8 +402,9 @@ describe('POST /api/agent/sessions', () => {
 
     const { status, body } = await create({ start: true });
 
-    assert.equal(status, 201);
-    assert.equal(body.setup.ok, false);
+    assert.equal(status, 202);
+    assert.equal(body.setup.state, 'failed');
+    assert.match(body.setup.message ?? '', /already exists on origin/);
     assert.equal(body.prdWritten, false);
     assert.equal(body.start?.ok, false);
     assert.equal(body.start?.error, 'setup_failed');
@@ -327,14 +413,14 @@ describe('POST /api/agent/sessions', () => {
     assert.equal(getSession(db, body.session.id)?.status, 'pending');
   });
 
-  it('still answers 201 with the session when the start itself fails', async () => {
+  it('keeps the session and reports a start that fails after setup', async () => {
     cloneHasGit = false;
 
     const { status, body } = await create({ start: true });
 
-    assert.equal(status, 201);
-    assert.equal(body.setup.ok, true);
-    assert.deepEqual(Object.keys(body.start ?? {}).sort(), ['error', 'message', 'ok']);
+    assert.equal(status, 202);
+    assert.equal(body.setup.state, 'ok');
+    assert.deepEqual(Object.keys(body.start ?? {}).sort(), ['error', 'message', 'ok', 'state']);
     assert.equal(body.start?.ok, false);
     assert.equal(body.start?.error, 'session_not_cloned');
     assert.notEqual(getSession(db, body.session.id), null);
@@ -355,7 +441,7 @@ describe('POST /api/agent/sessions', () => {
     deleteSession(db, plain.body.session.id);
 
     const sequential = await create({ maxParallelStories: 1, start: true });
-    assert.equal(sequential.status, 201);
+    assert.equal(sequential.status, 202);
     assert.equal(sequential.body.session.maxParallelStories, 1);
     assert.equal(getSession(db, sequential.body.session.id)?.maxParallelStories, 1);
   });
@@ -373,8 +459,8 @@ describe('POST /api/agent/sessions', () => {
     const first = await create({ name: 'support-models' });
     const second = await create({ name: 'support-board', parentSessionId: first.body.session.id, start: true });
 
-    assert.equal(second.status, 201);
-    assert.equal((second.body.session as { parentSessionId?: string | null }).parentSessionId, first.body.session.id);
+    assert.equal(second.status, 202);
+    assert.equal(second.accepted.session.parentSessionId, first.body.session.id);
     assert.equal(getSession(db, second.body.session.id)?.parentSessionId, first.body.session.id);
     // The parent is still pending, so the start waits for it.
     assert.equal(second.body.start?.ok, true);
@@ -421,7 +507,7 @@ describe('POST /api/agent/sessions', () => {
 
     const { status, body } = await create({ repositoryId: other.id });
 
-    assert.equal(status, 201);
+    assert.equal(status, 202);
     const stored = getSession(db, body.session.id);
     assert.equal(stored?.baseBranch, 'trunk');
     assert.equal(stored?.prTargetBranch, 'main');
@@ -436,7 +522,7 @@ describe('POST /api/agent/sessions', () => {
       scheduledStartAt: '2030-01-02T03:04:05+02:00',
     });
 
-    assert.equal(status, 201);
+    assert.equal(status, 202);
     assert.equal(body.session.scheduledStartAt, '2030-01-02T01:04:05.000Z');
     const stored = getSession(db, body.session.id);
     assert.equal(stored?.baseBranch, 'release');
@@ -517,9 +603,10 @@ describe('POST /api/agent/sessions', () => {
 
     const { status, body } = await create();
 
-    assert.equal(status, 201);
-    assert.equal(body.setup.ok, false);
-    assert.match(body.setup.message, /already exists on origin/);
+    assert.equal(status, 202);
+    assert.equal(body.setup.state, 'failed');
+    assert.match(body.setup.message ?? '', /already exists on origin/);
+    assert.equal(body.session.setupError, body.setup.message);
     assert.equal(body.prdWritten, false);
     assert.equal(body.session.status, 'pending');
     assert.equal(prdOnDisk(body.session.id), null);
@@ -537,6 +624,9 @@ describe('POST /api/agent/sessions', () => {
     const stored = getSession(db, body.session.id);
     assert.equal(stored?.pendingPrd, null);
     assert.equal(stored?.status, 'pending');
+    const after = await read(body.session.id);
+    assert.deepEqual(after.setup, { state: 'ok', message: null });
+    assert.equal(after.prdWritten, true);
   });
 
   it('can be marked ready afterwards like any session', async () => {

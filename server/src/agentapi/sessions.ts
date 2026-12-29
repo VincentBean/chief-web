@@ -2,11 +2,19 @@ import type { Request, RequestHandler } from 'express';
 
 import type { BuildService } from '../build/index.js';
 import type { Config } from '../config.js';
-import { buildQueuePosition, type Database, getQueuedBuild, getRepository, getSession } from '../db/index.js';
+import {
+  buildQueuePosition,
+  type Database,
+  getQueuedBuild,
+  getRepository,
+  getSession,
+  type Session,
+} from '../db/index.js';
 import { parsePrd, prdParses } from '../prd/index.js';
 import { parseCreate, respondWithFailure } from '../routes/sessions.js';
 import type { SessionService } from '../sessions/index.js';
 import { awaitedParent, draftHeldFor, parentOf } from '../stack/rules.js';
+import type { AgentCreations } from './creations.js';
 import { type AgentStartResult, startAgentSession } from './start.js';
 
 /** The longest PRD the agent API accepts, in characters. */
@@ -29,11 +37,15 @@ export interface AgentSessionDeps {
  * a ready-written PRD.
  *
  * Everything that can be rejected is rejected before the session row exists —
- * the body, the repository and the PRD itself. The PRD then rides on the row
- * until a setup succeeds and writes it into the clone; the session is left
- * `pending` either way, so nothing builds until the operator marks it ready.
+ * the body, the repository and the PRD itself. The answer comes as soon as the
+ * row exists (`202`): the clone, the PRD write and a requested start run after
+ * it, because on a busy host they take longer than a reverse proxy waits. The
+ * caller follows them with `GET /api/agent/sessions/:id`.
+ *
+ * The PRD rides on the row until a setup succeeds and writes it into the
+ * clone; the session is left `pending` either way unless `start` was asked for.
  */
-export function createAgentSession(db: Database, deps: AgentSessionDeps): RequestHandler {
+export function createAgentSession(db: Database, deps: AgentSessionDeps, creations: AgentCreations): RequestHandler {
   return (req, res) => {
     const parsed = parseCreate(req.body);
     if ('error' in parsed) {
@@ -86,8 +98,9 @@ export function createAgentSession(db: Database, deps: AgentSessionDeps): Reques
     // settings, so an omitted target follows its default base branch, and an
     // omitted code review is off rather than the global default.
     const targetGiven = input.prTargetBranch !== undefined && input.prTargetBranch !== null;
-    sessions
-      .create({
+    let session: Session;
+    try {
+      session = sessions.register({
         repositoryId: parsed.repositoryId,
         name: parsed.name,
         prTargetBranch: targetGiven
@@ -106,29 +119,35 @@ export function createAgentSession(db: Database, deps: AgentSessionDeps): Reques
           : { maxParallelStories: parsed.maxParallelStories }),
         ...(parsed.parentSessionId === undefined ? {} : { parentSessionId: parsed.parentSessionId }),
         pendingPrd: prd,
-      })
-      .then(async ({ session, setup }) => {
-        const prdWritten = setup.ok && getSession(db, session.id)?.pendingPrd === null;
-        const started = start ? await startCreated(db, deps, session.id, setup.ok && prdWritten) : null;
-        // A start moves the session on, so show it as it is now.
-        const shown = started?.ok === true ? started.session : null;
-        res.status(201).json({
-          session: shown ?? {
-            id: session.id,
-            name: session.name,
-            status: session.status,
-            branch: session.featureBranch,
-            scheduledStartAt: session.scheduledStartAt,
-            maxParallelStories: session.maxParallelStories,
-            parentSessionId: session.parent?.id ?? null,
-          },
-          setup: { ok: setup.ok, message: setup.message },
-          prdWritten,
-          url: sessionUrl(deps.config, req, session.id),
-          ...(started === null ? {} : { start: startView(started) }),
-        });
-      })
-      .catch((cause: unknown) => respondWithFailure(res, cause));
+      });
+    } catch (cause: unknown) {
+      respondWithFailure(res, cause);
+      return;
+    }
+
+    const id = session.id;
+    creations.run(id, start, async () => {
+      const { setup } = await sessions.setup(id);
+      if (!start) return null;
+      const prdWritten = setup.ok && getSession(db, id)?.pendingPrd === null;
+      return startView(await startCreated(db, deps, id, prdWritten));
+    });
+
+    res.status(202).json({
+      session: {
+        id: session.id,
+        name: session.name,
+        status: session.status,
+        branch: session.featureBranch,
+        scheduledStartAt: session.scheduledStartAt,
+        maxParallelStories: session.maxParallelStories,
+        parentSessionId: session.parentSessionId,
+      },
+      setup: { state: 'running', message: null },
+      prdWritten: false,
+      ...(start ? { start: { state: 'running' } } : {}),
+      url: sessionUrl(deps.config, req, id),
+    });
   };
 }
 
@@ -175,7 +194,11 @@ function startView(result: AgentStartResult): Record<string, unknown> {
  * PRD content reach the token holder. `queued`/`queuePosition` are read the
  * way `BuildView` reads them (extend-api US-005).
  */
-export function readAgentSession(db: Database, deps: Pick<AgentSessionDeps, 'config'>): RequestHandler {
+export function readAgentSession(
+  db: Database,
+  deps: Pick<AgentSessionDeps, 'config' | 'sessions'>,
+  creations: AgentCreations,
+): RequestHandler {
   return (req, res) => {
     const id = String(req.params.id);
     const session = getSession(db, id);
@@ -184,6 +207,8 @@ export function readAgentSession(db: Database, deps: Pick<AgentSessionDeps, 'con
       return;
     }
     const parent = parentOf(db, session);
+    const setup = setupView(session, deps.sessions()?.isSettingUp(id) === true || creations.running(id));
+    const start = creations.start(id);
     res.json({
       session: {
         id: session.id,
@@ -200,9 +225,37 @@ export function readAgentSession(db: Database, deps: Pick<AgentSessionDeps, 'con
         waitingForParent: awaitedParent(db, session) !== null,
         draftHeldForParent: session.prUrl !== null && draftHeldFor(db, session) !== null,
       },
+      setup,
+      prdWritten: setup.state === 'ok' && session.pendingPrd === null,
+      ...(start === null ? {} : { start }),
       url: sessionUrl(deps.config, req, session.id),
     });
   };
+}
+
+/** Where a session's setup stands, as the agent API reports it. */
+interface AgentSetupView {
+  readonly state: 'running' | 'ok' | 'failed';
+  readonly message: string | null;
+}
+
+/**
+ * Read from the session row once no setup runs: a pending session with an
+ * error failed; one still holding its PRD never got as far as writing it (the
+ * server restarted mid-setup, say). Anything else got past setup.
+ */
+function setupView(session: Session, settingUp: boolean): AgentSetupView {
+  if (settingUp) return { state: 'running', message: null };
+  if (session.status === 'pending') {
+    if (session.lastError !== null) return { state: 'failed', message: session.lastError };
+    if (session.pendingPrd !== null) {
+      return {
+        state: 'failed',
+        message: 'Setup did not finish, so the PRD is not in the clone yet. Use Retry setup in chief-web.',
+      };
+    }
+  }
+  return { state: 'ok', message: null };
 }
 
 /** `<PUBLIC_URL>/sessions/<id>`, or the request's own origin when PUBLIC_URL is unset. */

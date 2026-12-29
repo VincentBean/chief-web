@@ -89,6 +89,8 @@ describe('GET /api/agent/sessions/:id', () => {
         waitingForParent: false,
         draftHeldForParent: false,
       },
+      setup: { state: 'failed', message: 'Cloning the repository failed.' },
+      prdWritten: false,
       url: `${baseUrl}/sessions/${id}`,
     });
     for (const leak of ['container-abc123', 'secret plan', 'workspaces', 'A description']) {
@@ -112,6 +114,28 @@ describe('GET /api/agent/sessions/:id', () => {
     assert.equal(body.session.scheduledStartAt, null);
     assert.equal(body.session.pullRequestUrl, null);
     assert.equal(body.session.maxParallelStories, 1);
+  });
+
+  it('reports a setup that never wrote the PRD as failed, and a finished one as ok', async () => {
+    await start('');
+    const repository = createRepository(db, { name: 'demo', sshUrl: 'git@github.com:acme/demo.git', githubSlug: 'acme/demo' });
+    const session = createSession(db, {
+      repositoryId: repository.id,
+      name: 'interrupted',
+      baseBranch: 'main',
+      prTargetBranch: 'main',
+      pendingPrd: '# PRD: plan',
+    });
+
+    const interrupted = (await (await read(session.id)).json()) as { setup: { state: string }; prdWritten: boolean };
+    assert.equal(interrupted.setup.state, 'failed');
+    assert.equal(interrupted.prdWritten, false);
+
+    updateSession(db, session.id, { pendingPrd: null });
+    const written = (await (await read(session.id)).json()) as { setup: unknown; prdWritten: boolean; start?: unknown };
+    assert.deepEqual(written.setup, { state: 'ok', message: null });
+    assert.equal(written.prdWritten, true);
+    assert.equal(written.start, undefined);
   });
 
   it('answers queued: false and a null position for a session not on the build queue', async () => {
