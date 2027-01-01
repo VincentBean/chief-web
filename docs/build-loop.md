@@ -181,6 +181,32 @@ created one at a time, so two story starts never race over git's own files.
 `/worktrees/` is added to the clone's `.git/info/exclude`, so a worktree is
 never committed into the session branch.
 
+A fresh worktree has no installed dependencies and no tool caches, so each
+story would begin with a full `composer install` and with every cache empty: on
+a repository whose check runs PHPStan over the whole tree, that one cold check
+took 10 to 38 minutes of each story, against seconds with a warm cache. So a
+**merged story hands its ignored dependencies and caches to the next story's
+worktree**:
+
+- When a story is merged, before its worktree is removed, whatever of
+  `vendor`, `node_modules` and `storage/framework/cache/*` git ignores is moved
+  to `/workspace/warm/<epoch>-<story-id>/`. Only the newest such copy is kept,
+  so a session holds one at most.
+- A new worktree takes that copy and moves each entry in where the worktree has
+  nothing and git ignores it, so a tracked file is never taken or covered (in a
+  Laravel app, `storage/framework/cache/` itself is tracked for its
+  `.gitignore`; only ignored entries inside it, such as a PHPStan result cache,
+  come along). The copy is used up; a story that finds none installs as before.
+  The server logs `story worktree starts with what a merged story left` with
+  the entries it carried.
+- An abandoned attempt keeps nothing: a half-done install should not start the
+  next story.
+- Everything is moved, never copied, so it costs a rename. The agent is told the
+  folders may already be there and to run `composer install` / `npm install`
+  once anyway, because a lock file may have changed since.
+- PHPStan 2 stores its result cache with relative paths, so the cache still
+  holds in a worktree at another path.
+
 The build log stays one file. Lines from a parallel story are prefixed with its
 id (`[US-003] …`), and the log view has a story selector to show one story's
 lines only. The session page lists every story with its state — *ready*,
@@ -203,7 +229,9 @@ once. Then:
    written into `/workspace/repo/.chief/prds/<session-name>/` and, like
    everything under `.chief/`, **never committed**.
 2. The story's row becomes `done`, with its commit and merge SHAs.
-3. The worktree and the story branch are removed.
+3. The story's ignored dependencies and caches are kept for the next story
+   (see [Worktrees](#worktrees)), then the worktree and the story branch are
+   removed.
 4. The session branch is pushed, as after any completed story.
 5. The loop looks again for stories that can start now, so a dependent starts
    the moment the story it waited on is merged.

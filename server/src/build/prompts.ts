@@ -394,7 +394,11 @@ is the git worktree at \`${worktree.dir}\`, on the branch \`${worktree.branch}\`
   are done.
 - Never change anything in \`${CONTAINER_REPO_DIR}\` or in another story's worktree under
   \`${path.posix.dirname(worktree.dir)}/\`.
-- The \`prd.md\` and \`progress.md\` to update are the copies in your worktree, at the paths below.`;
+- The \`prd.md\` and \`progress.md\` to update are the copies in your worktree, at the paths below.
+- \`vendor/\`, \`node_modules/\` and tool caches may already be here, left by a story merged before
+  yours, so checks start warm. Keep them. A lock file may have changed since, so run
+  \`composer install\` (and \`npm install\` when \`node_modules/\` is here) once before your first
+  check: with nothing to change it takes seconds.`;
 }
 
 function prdContext(prd: AgentPromptInput['prd']): string | null {

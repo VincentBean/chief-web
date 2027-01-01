@@ -17,6 +17,7 @@ import {
   restoreWorkspaceSpec,
   storyBranch,
   type StoryTarget,
+  WARM_TAKEN_PREFIX,
   workspaceStatusSpec,
 } from './agent.js';
 import { type AgentToolCall, AgentOutputFormatter } from './stream.js';
@@ -146,12 +147,22 @@ export interface AgentRunner {
   /**
    * Creates `/workspace/worktrees/<story-id>` on `chief-story/<session>/<story-id>`
    * off the session branch's HEAD, after removing any leftover of either, and
-   * copies the PRD in (async stories US-006). Rejects when it could not.
-   * Optional: a runner without it runs every story in the clone.
+   * copies the PRD in (async stories US-006), then lays in the dependencies
+   * and tool caches the last merged story left, if any. Rejects when it could
+   * not. Optional: a runner without it runs every story in the clone.
    */
   addStoryWorktree?(containerId: string, sessionName: string, storyId: string): Promise<void>;
-  /** Removes a merged or abandoned story's worktree and branch. Never throws. */
-  removeStoryWorktree?(containerId: string, sessionName: string, storyId: string): Promise<void>;
+  /**
+   * Removes a merged or abandoned story's worktree and branch. With
+   * `keepWarm`, which only a merged story gets, its ignored dependencies and
+   * tool caches are kept for the next worktree first. Never throws.
+   */
+  removeStoryWorktree?(
+    containerId: string,
+    sessionName: string,
+    storyId: string,
+    options?: { readonly keepWarm?: boolean },
+  ): Promise<void>;
   /**
    * `git merge --no-ff` of a finished story's branch into the session branch
    * in `/workspace/repo` (async stories US-007). Never throws: a merge that
@@ -388,13 +399,29 @@ export class ContainerAgentRunner implements AgentRunner {
         `creating the worktree of ${storyId} failed (exit ${String(result.exitCode)})${stderr === '' ? '' : `: ${stderr}`}`,
       );
     }
+    const carried = result.stdout
+      .split('\n')
+      .filter((line) => line.startsWith(WARM_TAKEN_PREFIX))
+      .map((line) => line.slice(WARM_TAKEN_PREFIX.length).trim());
+    if (carried.length > 0) {
+      logger.info('story worktree starts with what a merged story left', {
+        container: containerId,
+        story: storyId,
+        carried,
+      });
+    }
   }
 
-  async removeStoryWorktree(containerId: string, sessionName: string, storyId: string): Promise<void> {
+  async removeStoryWorktree(
+    containerId: string,
+    sessionName: string,
+    storyId: string,
+    options: { readonly keepWarm?: boolean } = {},
+  ): Promise<void> {
     try {
       const result = await this.exec.runExec(
         containerId,
-        removeStoryWorktreeSpec(sessionName, storyId),
+        removeStoryWorktreeSpec(sessionName, storyId, options),
         WORKTREE_TIMEOUT_MS,
       );
       if (result.exitCode !== 0 || result.timedOut) {

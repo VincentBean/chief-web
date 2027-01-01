@@ -312,13 +312,108 @@ git worktree prune
 git branch -D "$CHIEF_STORY_BRANCH" >/dev/null 2>&1 || true`;
 
 /**
+ * Where a merged story's installed dependencies and tool caches wait for the
+ * next story's worktree. It is outside `/workspace/worktrees`, which the clean-up
+ * in front of every run empties, so the session's next run starts warm too.
+ */
+export const WARM_DIR = `${RUNNER_WORKSPACE_DIR}/warm`;
+
+/**
+ * What a merged story hands on to the next worktree, relative to the worktree;
+ * the shell expands the `*`. Only an entry git ignores is ever moved, in either
+ * direction, so nothing tracked is taken from a checkout or laid over one.
+ *
+ * A fresh worktree has none of these, so every story used to begin with a full
+ * `composer install` and with empty tool caches. On leo that meant PHPStan's
+ * check of the whole tree ran cold in every story (Laravel keeps the ignored
+ * caches inside `storage/framework/cache/`): 10 to 38 minutes, against seconds
+ * with the cache a previous story left. PHPStan 2 stores that cache with
+ * relative paths, so it holds in a worktree at another path.
+ */
+export const WARM_PATHS: readonly string[] = ['vendor', 'node_modules', 'storage/framework/cache/*'];
+
+/** The stdout line the add prints for each entry it carried in: `warm <path>`. */
+export const WARM_TAKEN_PREFIX = 'warm ';
+
+/**
+ * Moves the merged story's {@link WARM_PATHS} out of its worktree into
+ * `$CHIEF_WARM/<epoch>-<story-id>/`, before the worktree is removed.
+ *
+ * Only a merged story's copy is kept: its checks passed against the code now on
+ * the session branch, while an abandoned attempt can leave a half-done install
+ * behind. It is staged under a dot name and renamed into place whole, so an add
+ * running meanwhile never takes half of one. Only the newest is kept, so a
+ * session holds one spare copy on the data disk at most; an older one is
+ * renamed away before it is deleted, because an add may be claiming it by a
+ * rename at that very moment, and only one of the two renames can win.
+ *
+ * Moves, never copies: `/workspace` is one filesystem, so each move is a
+ * rename. Nothing here may fail the removal, hence the subshell and `|| true`.
+ */
+const KEEP_WARM_SCRIPT = `if [ -d "$CHIEF_WORKTREE" ]; then (
+    set +e
+    story=\${CHIEF_WORKTREE##*/}
+    incoming="$CHIEF_WARM/.incoming-$story"
+    rm -rf "$incoming"
+    mkdir -p "$incoming/tree" || exit 0
+    cd "$CHIEF_WORKTREE" || exit 0
+    for item in $CHIEF_WARM_PATHS; do
+        [ -e "$item" ] || continue
+        git check-ignore -q "$item" || continue
+        mkdir -p "$incoming/tree/$(dirname "$item")" &&
+            mv "$item" "$incoming/tree/$item" &&
+            printf '%s\\n' "$item" >> "$incoming/paths"
+    done
+    if [ -s "$incoming/paths" ]; then
+        mv "$incoming" "$CHIEF_WARM/$(date +%s)-$story" || rm -rf "$incoming"
+        ls -1 "$CHIEF_WARM" | grep -v '^\\.' | sort -r | tail -n +2 | while IFS= read -r old; do
+            mv "$CHIEF_WARM/$old" "$CHIEF_WARM/.dropping-$old" 2>/dev/null && rm -rf "$CHIEF_WARM/.dropping-$old"
+        done
+    else
+        rm -rf "$incoming"
+    fi
+) || true; fi`;
+
+/**
+ * Lays the newest copy {@link KEEP_WARM_SCRIPT} kept into a fresh worktree, and
+ * prints `warm <path>` for each entry it moved in.
+ *
+ * The copy is claimed by renaming it first, so two adds can never share one.
+ * An entry goes in only where the worktree has nothing yet and git ignores it
+ * there; a directory is asked about as `<path>/`, because a pattern such as
+ * `node_modules/` matches only a directory and the path does not exist yet.
+ * Whatever is not laid in is deleted with the claimed copy. Like the keep, this
+ * never fails the add: a story that finds no copy installs as it always has.
+ */
+const TAKE_WARM_SCRIPT = `if [ -d "$CHIEF_WARM" ]; then (
+    set +e
+    newest=$(ls -1 "$CHIEF_WARM" | grep -v '^\\.' | sort | tail -n 1)
+    [ -n "$newest" ] || exit 0
+    taking="$CHIEF_WARM/.taking-\${CHIEF_WORKTREE##*/}"
+    rm -rf "$taking"
+    mv "$CHIEF_WARM/$newest" "$taking" || exit 0
+    cd "$CHIEF_WORKTREE" || exit 0
+    while IFS= read -r item; do
+        [ -e "$taking/tree/$item" ] || continue
+        [ -e "$item" ] && continue
+        probe=$item
+        [ -d "$taking/tree/$item" ] && probe="$item/"
+        git check-ignore -q "$probe" || continue
+        mkdir -p "$(dirname "$item")" && mv "$taking/tree/$item" "$item" && echo "${WARM_TAKEN_PREFIX}$item"
+    done < "$taking/paths"
+    rm -rf "$taking"
+) || true; fi`;
+
+/**
  * Creates the worktree a parallel story runs in (async stories US-006), off the
  * session branch's HEAD in `/workspace/repo`.
  *
  * `.chief/` is never committed, so a fresh worktree has no `prd.md` and no
  * `progress.md`: both are copied in from the clone, because the agent updates
  * the worktree's copies and chief-web reads them back from there. A feedback
- * session's screenshots come along; the live `agent.log` does not.
+ * session's screenshots come along; the live `agent.log` does not. Last, the
+ * installed dependencies and tool caches a merged story left are laid in
+ * ({@link TAKE_WARM_SCRIPT}).
  *
  * Every value goes in through the environment, as in session setup, so nothing
  * from a session name is ever parsed as shell.
@@ -339,13 +434,15 @@ mkdir -p "$CHIEF_WORKTREE/$CHIEF_PRD_DIR"
 for file in prd.md progress.md; do
     if [ -f "$CHIEF_PRD_DIR/$file" ]; then cp "$CHIEF_PRD_DIR/$file" "$CHIEF_WORKTREE/$CHIEF_PRD_DIR/$file"; fi
 done
-if [ -d "$CHIEF_PRD_DIR/screenshots" ]; then cp -R "$CHIEF_PRD_DIR/screenshots" "$CHIEF_WORKTREE/$CHIEF_PRD_DIR/"; fi`,
+if [ -d "$CHIEF_PRD_DIR/screenshots" ]; then cp -R "$CHIEF_PRD_DIR/screenshots" "$CHIEF_WORKTREE/$CHIEF_PRD_DIR/"; fi
+${TAKE_WARM_SCRIPT}`,
     ],
     env: [
       ...worktreeEnv(sessionName, storyId),
       `CHIEF_WORKTREES=${WORKTREES_DIR}`,
       `CHIEF_PRD_DIR=${prdDirFor(sessionName)}`,
       `CHIEF_EXCLUDE=${WORKTREES_EXCLUDE}`,
+      `CHIEF_WARM=${WARM_DIR}`,
     ],
     workingDir: CONTAINER_REPO_DIR,
   };
@@ -353,12 +450,25 @@ if [ -d "$CHIEF_PRD_DIR/screenshots" ]; then cp -R "$CHIEF_PRD_DIR/screenshots" 
 
 /**
  * `git worktree remove --force` and `git branch -D` for a story that was merged
- * or abandoned (async stories US-006).
+ * or abandoned (async stories US-006). With `keepWarm`, for a merged story, its
+ * installed dependencies and tool caches are moved aside first, for the next
+ * story's worktree ({@link KEEP_WARM_SCRIPT}).
  */
-export function removeStoryWorktreeSpec(sessionName: string, storyId: string): ExecSpec {
+export function removeStoryWorktreeSpec(
+  sessionName: string,
+  storyId: string,
+  options: { readonly keepWarm?: boolean } = {},
+): ExecSpec {
+  if (options.keepWarm !== true) {
+    return {
+      cmd: ['/bin/sh', '-c', REMOVE_WORKTREE_SCRIPT],
+      env: worktreeEnv(sessionName, storyId),
+      workingDir: CONTAINER_REPO_DIR,
+    };
+  }
   return {
-    cmd: ['/bin/sh', '-c', REMOVE_WORKTREE_SCRIPT],
-    env: worktreeEnv(sessionName, storyId),
+    cmd: ['/bin/sh', '-c', `${KEEP_WARM_SCRIPT}\n${REMOVE_WORKTREE_SCRIPT}`],
+    env: [...worktreeEnv(sessionName, storyId), `CHIEF_WARM=${WARM_DIR}`, `CHIEF_WARM_PATHS=${WARM_PATHS.join(' ')}`],
     workingDir: CONTAINER_REPO_DIR,
   };
 }
@@ -482,12 +592,14 @@ for ref in $(git for-each-ref --format='%(refname)' "refs/heads/$CHIEF_BRANCH_PR
     branch=\${ref#refs/heads/}
     if git branch -D "$branch" >/dev/null 2>&1; then echo "branch $branch"; else status=1; fi
 done
+rm -rf "$CHIEF_WARM"/.incoming-* "$CHIEF_WARM"/.taking-* "$CHIEF_WARM"/.dropping-*
 exit $status`,
     ],
     env: [
       `CHIEF_WORKTREES=${WORKTREES_DIR}`,
       `CHIEF_BRANCH_PREFIX=chief-story/${sessionName}`,
       `CHIEF_MERGE_ABORTED=${RECOVERY_MERGE_ABORTED}`,
+      `CHIEF_WARM=${WARM_DIR}`,
     ],
     workingDir: CONTAINER_REPO_DIR,
   };

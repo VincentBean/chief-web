@@ -270,7 +270,9 @@ export class StoryMerger {
     });
     story.log?.write(`\n${storyId}: merged into the session branch as ${mergeSha}\n`);
     logger.info('story merged', { session: session.id, story: storyId, merge: mergeSha });
-    await this.runner.removeStoryWorktree?.(containerId, session.name, storyId);
+    // Its vendor/ and tool caches passed its checks against what is now the
+    // session branch, so the next story's worktree starts from them.
+    await this.runner.removeStoryWorktree?.(containerId, session.name, storyId, { keepWarm: true });
     return { code: 'merged' };
   }
 

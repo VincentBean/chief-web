@@ -66,6 +66,8 @@ import {
   leftoverSignalSpec,
   removeStoryWorktreeSpec,
   storyAgentPidFile,
+  WARM_DIR,
+  WARM_PATHS,
   wrapAgentCommand,
 } from './agent.js';
 import {
@@ -4414,6 +4416,7 @@ describe('story worktrees (async stories US-006)', () => {
       'CHIEF_WORKTREES=/workspace/worktrees',
       'CHIEF_PRD_DIR=.chief/prds/add-login',
       'CHIEF_EXCLUDE=/worktrees/',
+      'CHIEF_WARM=/workspace/warm',
     ]);
     const add = script.indexOf('git worktree add "$CHIEF_WORKTREE" -b "$CHIEF_STORY_BRANCH" "$base"');
     assert.ok(add > 0);
@@ -4427,6 +4430,17 @@ describe('story worktrees (async stories US-006)', () => {
     assert.deepEqual(remove.env, spec.env.slice(0, 2));
     assert.match(remove.cmd[2] ?? '', /git worktree remove --force "\$CHIEF_WORKTREE"/);
     assert.match(remove.cmd[2] ?? '', /git branch -D "\$CHIEF_STORY_BRANCH"/);
+    assert.equal((remove.cmd[2] ?? '').includes('CHIEF_WARM'), false, 'an abandoned attempt keeps nothing');
+
+    const keep = removeStoryWorktreeSpec('add-login', 'US-002', { keepWarm: true });
+    assert.equal(WARM_DIR, '/workspace/warm');
+    assert.deepEqual(keep.env, [
+      ...spec.env.slice(0, 2),
+      'CHIEF_WARM=/workspace/warm',
+      `CHIEF_WARM_PATHS=${WARM_PATHS.join(' ')}`,
+    ]);
+    const keepScript = keep.cmd[2] ?? '';
+    assert.ok(keepScript.indexOf('$CHIEF_WARM_PATHS') < keepScript.indexOf('git worktree remove --force'));
   });
 
   it('really makes, re-makes and removes a worktree with git', () => {
@@ -4472,6 +4486,101 @@ describe('story worktrees (async stories US-006)', () => {
     run(removeStoryWorktreeSpec('add-login', 'US-002'));
     assert.equal(fs.existsSync(worktree), false);
     assert.equal(git('branch', '--list', 'chief-story/*').trim(), '');
+  });
+
+  it("hands a merged story's ignored dependencies and caches to the next worktree, and nothing else", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'chief-warm-'));
+    tempDirs.push(root);
+    const repo = path.join(root, 'repo');
+    const git = (...args: string[]): string => execFileSync('git', args, { cwd: repo, encoding: 'utf8' });
+    const write = (file: string, text: string): void => {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, text);
+    };
+    fs.mkdirSync(repo);
+    git('init', '-q', '-b', 'chief/add-login');
+    // As a Laravel app has it: vendor/ ignored, a directory-only pattern for
+    // node_modules/, and storage/framework/cache/ tracked for its .gitignore
+    // files while what tools put in it is ignored.
+    write(path.join(repo, '.gitignore'), '/vendor\nnode_modules/\n');
+    write(path.join(repo, 'storage/framework/cache/.gitignore'), '*\n!data/\n!.gitignore\n');
+    write(path.join(repo, 'storage/framework/cache/data/.gitignore'), '*\n!.gitignore\n');
+    write(path.join(repo, 'app.php'), '<?php\n');
+    git('add', '-A');
+    git('-c', 'user.email=chief@example.com', '-c', 'user.name=chief', 'commit', '-q', '-m', 'init');
+    const run = (spec: ExecSpec): string => {
+      const env = Object.fromEntries(
+        (spec.env ?? []).map((entry) => {
+          const [key = '', value = ''] = entry.split(/=(.*)/s);
+          return [key, value.replace('/workspace/', `${root}/`)];
+        }),
+      );
+      return execFileSync(spec.cmd[0] ?? '', spec.cmd.slice(1), {
+        cwd: repo,
+        env: { ...process.env, ...env },
+        encoding: 'utf8',
+        stdio: 'pipe',
+      });
+    };
+    const warm = path.join(root, 'warm');
+    const kept = (): string[] => (fs.existsSync(warm) ? fs.readdirSync(warm).sort() : []);
+    const first = path.join(root, 'worktrees/US-001');
+    const second = path.join(root, 'worktrees/US-002');
+
+    // The first story starts cold: there is nothing to take yet.
+    assert.equal(run(addStoryWorktreeSpec('add-login', 'US-001')).includes('warm '), false);
+    write(path.join(first, 'vendor/autoload.php'), 'autoload');
+    write(path.join(first, 'node_modules/left-pad/index.js'), 'pad');
+    write(path.join(first, 'storage/framework/cache/check-changed/phpstan/resultCache.php'), 'cache');
+    write(path.join(first, 'storage/framework/cache/data/ab/cd'), 'app cache');
+    write(path.join(first, 'notes.txt'), 'untracked, not ignored');
+    write(path.join(first, 'app.php'), '<?php // edited\n');
+
+    run(removeStoryWorktreeSpec('add-login', 'US-001', { keepWarm: true }));
+    assert.equal(fs.existsSync(first), false);
+    assert.equal(git('branch', '--list', 'chief-story/*').trim(), '');
+    const [copy, ...more] = kept();
+    assert.match(copy ?? '', /^\d+-US-001$/);
+    assert.deepEqual(more, []);
+    assert.deepEqual(fs.readFileSync(path.join(warm, copy ?? '', 'paths'), 'utf8').trim().split('\n'), [
+      'vendor',
+      'node_modules',
+      'storage/framework/cache/check-changed',
+    ]);
+
+    const carried = run(addStoryWorktreeSpec('add-login', 'US-002'))
+      .split('\n')
+      .filter((line) => line.startsWith('warm '));
+    assert.deepEqual(carried, ['warm vendor', 'warm node_modules', 'warm storage/framework/cache/check-changed']);
+    assert.equal(fs.readFileSync(path.join(second, 'vendor/autoload.php'), 'utf8'), 'autoload');
+    assert.equal(fs.readFileSync(path.join(second, 'node_modules/left-pad/index.js'), 'utf8'), 'pad');
+    assert.equal(
+      fs.readFileSync(path.join(second, 'storage/framework/cache/check-changed/phpstan/resultCache.php'), 'utf8'),
+      'cache',
+    );
+    // Tracked files come from the branch, and nothing that was not ignored came along.
+    assert.equal(fs.readFileSync(path.join(second, 'app.php'), 'utf8'), '<?php\n');
+    assert.equal(fs.existsSync(path.join(second, 'notes.txt')), false);
+    assert.equal(fs.existsSync(path.join(second, 'storage/framework/cache/data/ab')), false);
+    assert.ok(fs.existsSync(path.join(second, 'storage/framework/cache/data/.gitignore')));
+    assert.equal(execFileSync('git', ['status', '--porcelain'], { cwd: second, encoding: 'utf8' }), '');
+    assert.deepEqual(kept(), [], 'the copy is used up, not shared');
+
+    // An abandoned attempt keeps nothing.
+    run(removeStoryWorktreeSpec('add-login', 'US-002'));
+    assert.deepEqual(kept(), []);
+
+    // Of two stories merged one after the other, only the newer copy is kept.
+    for (const storyId of ['US-003', 'US-004']) {
+      run(addStoryWorktreeSpec('add-login', storyId));
+      write(path.join(root, 'worktrees', storyId, 'vendor/autoload.php'), storyId);
+    }
+    run(removeStoryWorktreeSpec('add-login', 'US-003', { keepWarm: true }));
+    run(removeStoryWorktreeSpec('add-login', 'US-004', { keepWarm: true }));
+    assert.equal(kept().length, 1);
+    assert.match(kept()[0] ?? '', /-US-004$/);
+    run(addStoryWorktreeSpec('add-login', 'US-005'));
+    assert.equal(fs.readFileSync(path.join(root, 'worktrees/US-005/vendor/autoload.php'), 'utf8'), 'US-004');
   });
 
   describe('through the container', () => {
