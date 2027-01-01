@@ -498,14 +498,14 @@ out.
 
 With more than one account signed in, a session or PR run whose account is
 held does not have to wait for it. Before launching, chief-web looks for an
-account that is signed in, is not held, and whose 5-hour usage is **at most
-95%**, and runs the work there; when several qualify it takes the first in the
-drain order — no 7-day window first, then the lowest 7-day usage, then the
-lowest 5-hour usage and the first in the list. Work that names no account and
+account that is signed in, is not held, and whose 5-hour and 7-day usage are
+**at most 95%**, and runs the work there; when several qualify it takes the
+first in the drain order — no 7-day window first, then the week that resets
+soonest, then the lowest 7-day and 5-hour usage and the first in the list. Work that names no account and
 has no pinned default does not fail over at all: the
 [automatic choice](claude-auth.md#automatic-choice) places each launch on an
-account with room in the first place. The ceiling keeps work off an account that would be
-refused minutes into the run. Only when nothing qualifies does the work wait
+account with room in the first place. The ceiling keeps work off an account that would soon be
+refused in the middle of a run. Only when nothing qualifies does the work wait
 for its own account, exactly as described above, and the server logs once why.
 
 **A running build moves too.** When the account under a build is held while

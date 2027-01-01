@@ -3,7 +3,7 @@ import type { Database } from '../db/index.js';
 import { claudeAccountSignedIn } from '../settings/index.js';
 import type { VoiceEventSink } from '../voice/events.js';
 import {
-  FAILOVER_MAX_FIVE_HOUR_UTILIZATION,
+  ACCOUNT_MAX_UTILIZATION,
   type FailoverCandidate,
   type FailoverUsage,
   failoverEligible,
@@ -11,6 +11,7 @@ import {
   heldAt,
   pickAutomaticAccount,
   pickFailoverAccount,
+  sevenDayOf,
 } from '../claude/failover.js';
 import { logger } from '../lib/logger.js';
 
@@ -194,14 +195,18 @@ export class UsageLimitHold {
     const reason =
       eligible.length === 0
         ? 'no other signed-in account is free of a usage-limit hold'
-        : `every other account is above ${FAILOVER_MAX_FIVE_HOUR_UTILIZATION}% of its 5-hour window`;
+        : `every other account is above ${String(ACCOUNT_MAX_UTILIZATION)}% of its 5-hour or 7-day window`;
     if (this.waitReasons.get(accountId) === reason) return;
     this.waitReasons.set(accountId, reason);
     logger.info('held claude account has no failover; its work waits', {
       account: accountId,
       until,
       reason,
-      candidates: eligible.map((account) => ({ id: account.id, fiveHour: fiveHourOf(account) })),
+      candidates: eligible.map((account) => ({
+        id: account.id,
+        fiveHour: fiveHourOf(account),
+        sevenDay: sevenDayOf(account),
+      })),
     });
   }
 

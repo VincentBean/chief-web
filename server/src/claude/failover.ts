@@ -7,11 +7,20 @@
  *
  * 1. accounts with no 7-day window first: they have no weekly quota to save,
  *    and 5-hour capacity left idle is simply lost;
- * 2. then the accounts with a 7-day window, lowest 7-day usage first, so they
- *    drain about evenly over the week;
+ * 2. then the accounts with a 7-day window, the one whose window **resets
+ *    soonest** first: whatever is left of a week at its reset is lost, so the
+ *    quota that expires first is spent first. Percentages of different plans
+ *    say nothing about each other (59% of a Pro week is far less than 16% of
+ *    a Max week), so usage only breaks ties. A window with no reset time has
+ *    not started yet — nothing is lost by waiting — and comes last;
  * 3. then accounts whose usage is unknown — not fetched yet, or not a plan
  *    login (an API-key or console account, which costs money per token);
- * 4. ties go to the lower 5-hour usage, then to the position in the list.
+ * 4. ties go to the lower 7-day usage, then the lower 5-hour usage, then to
+ *    the position in the list.
+ *
+ * Plans differ in which windows they have — Max plans have no 5-hour window
+ * any more, Pro has both — so whether an account still has **room** is judged
+ * on every window it has: at most {@link ACCOUNT_MAX_UTILIZATION}% of each.
  *
  * This module only *chooses* — pure, so the rules can be tested without a
  * database, a clock or a usage endpoint. The hold (`limits/hold.ts`) feeds it
@@ -19,16 +28,18 @@
  */
 
 /**
- * No account is chosen whose 5-hour window is above this percentage while
- * another one has room: it would hit the same wall within minutes and arm a
- * hold on its way. Automatic work leaves an account once it passes this, and
+ * No account is chosen with a window (5-hour or 7-day) above this percentage
+ * while another one has room: it would hit the same wall soon and arm a hold
+ * on its way. Automatic work leaves an account once it passes this, and
  * failover never moves work onto one above it.
  */
-export const FAILOVER_MAX_FIVE_HOUR_UTILIZATION = 95;
+export const ACCOUNT_MAX_UTILIZATION = 95;
 
 /** One rolling window, as far as the choice cares. */
 export interface FailoverUsageWindow {
   readonly utilization: number;
+  /** When the window resets (ISO-8601); absent or `null` when it has not started. */
+  readonly resetsAt?: string | null;
 }
 
 /**
@@ -63,12 +74,12 @@ export interface FailoverHold {
 
 /**
  * The account held work should continue on: among the signed-in accounts that
- * are not held at `now` and whose 5-hour window is at most
- * {@link FAILOVER_MAX_FIVE_HOUR_UTILIZATION}, `current` — the account the
- * work's container already fails over to — while it still qualifies, else the
- * first in the drain order ({@link compareDrainOrder}). An unknown 5-hour
- * window counts as 0 — an account that has not been measured yet is not one to
- * avoid. `null` when no account qualifies.
+ * are not held at `now` and that have room (every window at most
+ * {@link ACCOUNT_MAX_UTILIZATION}%), `current` — the account the work's
+ * container already fails over to — while it still qualifies, else the first
+ * in the drain order ({@link compareDrainOrder}). An unknown window counts as
+ * 0 — an account that has not been measured yet is not one to avoid. `null`
+ * when no account qualifies.
  */
 export function pickFailoverAccount(
   accounts: readonly FailoverCandidate[],
@@ -76,7 +87,7 @@ export function pickFailoverAccount(
   now: Date = new Date(),
   current: string | null = null,
 ): string | null {
-  const roomy = failoverEligible(accounts, heldAt(holds, now)).filter(hasFiveHourRoom);
+  const roomy = failoverEligible(accounts, heldAt(holds, now)).filter(hasRoom);
   if (current !== null && roomy.some((account) => account.id === current)) return current;
   return firstInDrainOrder(roomy)?.id ?? null;
 }
@@ -85,16 +96,16 @@ export function pickFailoverAccount(
  * The account work that names none launches on (the automatic choice).
  *
  * `current` is the account the work's container already runs on, if any. It
- * is kept while it is signed in, not held, and its 5-hour window is at most
- * {@link FAILOVER_MAX_FIVE_HOUR_UTILIZATION}: moving a session means
- * recreating its container, so it stays where it is until that account is
- * nearly drained. Otherwise the first account with room in the drain order
+ * is kept while it is signed in, not held, and has room (every window at most
+ * {@link ACCOUNT_MAX_UTILIZATION}%): moving a session means recreating its
+ * container, so it stays where it is until that account is nearly drained.
+ * Otherwise the first account with room in the drain order
  * ({@link compareDrainOrder}) is chosen.
  *
  * When every usable account is above the ceiling the work still runs — there
- * is no hold to wait for — on `current` if it is usable, else on the one with
- * the lowest 5-hour usage. `null` only when no signed-in account is free of a
- * hold.
+ * is no hold to wait for — on `current` if it is usable, else on the one whose
+ * fullest window is the least full. `null` only when no signed-in account is
+ * free of a hold.
  */
 export function pickAutomaticAccount(
   accounts: readonly FailoverCandidate[],
@@ -104,16 +115,16 @@ export function pickAutomaticAccount(
 ): string | null {
   const usable = failoverEligible(accounts, heldAt(holds, now));
   const stay = usable.find((account) => account.id === current);
-  if (stay !== undefined && hasFiveHourRoom(stay)) return stay.id;
-  const best = firstInDrainOrder(usable.filter(hasFiveHourRoom));
+  if (stay !== undefined && hasRoom(stay)) return stay.id;
+  const best = firstInDrainOrder(usable.filter(hasRoom));
   if (best !== null) return best.id;
   if (stay !== undefined) return stay.id;
   let least: FailoverCandidate | null = null;
   for (const account of usable) {
     if (
       least === null ||
-      fiveHourOf(account) < fiveHourOf(least) ||
-      (fiveHourOf(account) === fiveHourOf(least) && account.position < least.position)
+      fullestWindowOf(account) < fullestWindowOf(least) ||
+      (fullestWindowOf(account) === fullestWindowOf(least) && account.position < least.position)
     ) {
       least = account;
     }
@@ -128,6 +139,7 @@ export function pickAutomaticAccount(
 export function compareDrainOrder(a: FailoverCandidate, b: FailoverCandidate): number {
   return (
     drainTier(a) - drainTier(b) ||
+    compareNumbers(sevenDayResetOf(a), sevenDayResetOf(b)) ||
     sevenDayOf(a) - sevenDayOf(b) ||
     fiveHourOf(a) - fiveHourOf(b) ||
     a.position - b.position
@@ -152,8 +164,29 @@ export function fiveHourOf(account: FailoverCandidate): number {
 }
 
 /** The 7-day utilization the choice uses: unknown or absent counts as 0. */
-function sevenDayOf(account: FailoverCandidate): number {
+export function sevenDayOf(account: FailoverCandidate): number {
   return account.usage?.sevenDay?.utilization ?? 0;
+}
+
+/** The utilization of the account's fullest window: how close it is to a refusal. */
+function fullestWindowOf(account: FailoverCandidate): number {
+  return Math.max(fiveHourOf(account), sevenDayOf(account));
+}
+
+/**
+ * When the account's 7-day window resets, as epoch ms: `Infinity` when it has
+ * not started (no reset time) or the account has no such window, so a running
+ * week always comes first. Only compared within one drain tier.
+ */
+function sevenDayResetOf(account: FailoverCandidate): number {
+  const resetsAt = account.usage?.sevenDay?.resetsAt ?? null;
+  if (resetsAt === null) return Number.POSITIVE_INFINITY;
+  const at = Date.parse(resetsAt);
+  return Number.isNaN(at) ? Number.POSITIVE_INFINITY : at;
+}
+
+function compareNumbers(a: number, b: number): number {
+  return a < b ? -1 : a > b ? 1 : 0;
 }
 
 /** 0: no 7-day window; 1: a 7-day window; 2: usage unknown. */
@@ -163,8 +196,9 @@ function drainTier(account: FailoverCandidate): number {
   return usage.sevenDay === null ? 0 : 1;
 }
 
-function hasFiveHourRoom(account: FailoverCandidate): boolean {
-  return fiveHourOf(account) <= FAILOVER_MAX_FIVE_HOUR_UTILIZATION;
+/** Every window the account has is at most {@link ACCOUNT_MAX_UTILIZATION}%. */
+export function hasRoom(account: FailoverCandidate): boolean {
+  return fullestWindowOf(account) <= ACCOUNT_MAX_UTILIZATION;
 }
 
 function firstInDrainOrder(accounts: readonly FailoverCandidate[]): FailoverCandidate | null {

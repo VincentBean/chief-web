@@ -2600,7 +2600,7 @@ function AccountPanel({
             : session.automaticClaudeAccount
               ? runningOn === null
                 ? 'Chosen automatically at the next agent run: the account with the most room.'
-                : `Chosen automatically: running on ${nameOf(runningOn)} until its 5-hour window is nearly used up.`
+                : `Chosen automatically: running on ${nameOf(runningOn)} until its usage is nearly used up.`
               : session.claudeAccountId === null
                 ? 'Following the default account from Settings.'
                 : claude?.defaultIsExplicit === false

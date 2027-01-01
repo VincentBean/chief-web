@@ -340,8 +340,8 @@ chosen; the work fails over or waits, see below).
 **Automatic, or the default.** The first choice stores no account of its own,
 so a later change of the setting reaches the session too. With no default
 pinned it reads **Automatic**: chief-web picks the account at each launch of
-agent work — accounts without a 7-day limit first, then the lowest 7-day
-usage — and keeps the session on it until its 5-hour usage passes 95%
+agent work — accounts without a 7-day limit first, then the week that resets
+soonest — and keeps the session on it until its 5-hour or 7-day usage passes 95%
 ([Automatic choice](claude-auth.md#automatic-choice)). The open list says which
 account it would pick now. With a default pinned by **Make default** in
 [Settings → Claude Code](claude-auth.md#make-default), it reads **Default
@@ -373,7 +373,7 @@ can no longer be changed (`409 claude_account_locked`).
 **Failover.** When the session's own or pinned account is held by its
 [usage limit](build-loop.md#the-usage-limit-hold), the session does not have to
 wait: it runs on another signed-in account that is not held and whose 5-hour
-usage is at most 95% — the first in the same drain order the automatic choice
+and 7-day usage are at most 95% — the first in the same drain order the automatic choice
 uses. (An automatic session needs no failover: its next launch is simply placed
 elsewhere, and the card reads **Chosen automatically: running on <name>**.) The card's badge names the account
 it is actually running on, the card reads **Running on <other> while <own> is

@@ -175,6 +175,17 @@ the CLI refresh it itself in a `--rm` runner container (`claude auth status
 expired). Only when the refresh token is gone, or the refresh leaves the token
 expired, does the account read “sign in again” in Settings and the sidebar.
 
+The usage endpoint rate-limits (`429`). A read that fails for a reason that
+passes by itself (a `429`, a `5xx` or the network) does not replace the last
+good reading. That reading stays, with its own `fetchedAt`, for up to 30
+minutes and never past the reset of one of its windows. Without it, the
+account would read as “usage unknown” and drop to the back of the
+[automatic choice](#automatic-choice). After such a failure the next read of
+that account waits one cache interval, and the wait doubles with each failure
+in a row, up to 10 minutes. A longer `Retry-After` is honoured up to the same
+cap. Any other failure (a `401`, a signed-out account) replaces the reading
+straight away.
+
 ## Which account work runs on
 
 **Sessions.** A session stores `claudeAccountId` (`null` = follow the default);
@@ -228,22 +239,31 @@ them in this order:
 
 1. **accounts with no 7-day window** first. They have no weekly quota to save,
    and 5-hour capacity left idle is simply lost;
-2. then the accounts with a 7-day window, **lowest 7-day usage first**, so they
-   drain about evenly over the week;
+2. then the accounts with a 7-day window, **the week that resets soonest
+   first**. Whatever is left of a week at its reset is lost, so the quota that
+   expires first is spent first. Percentages of different plans are not
+   comparable (59% of a Pro week is far less work than 16% of a Max week), so
+   usage only breaks ties here. A week that has not started yet (no reset
+   time) loses nothing by waiting and comes after every running one;
 3. then accounts whose usage is unknown — not read yet, or not a plan login
    (an API-key or console account bills per token, so it goes last);
-4. ties go to the lower 5-hour usage, then to the position in the list.
+4. ties go to the lower 7-day usage, then the lower 5-hour usage, then to the
+   position in the list.
+
+An account has **room** while each window it has is at most 95%. Plans differ
+in which windows they have: Max plans no longer have a 5-hour window, Pro has
+both. So a Max account is judged on its week alone.
 
 **A session stays where it is** while its account has room: a container's
-account is kept as long as that account is signed in, not held and its 5-hour
-usage is **at most 95%** — even when another account now ranks first. Moving a
+account is kept as long as that account is signed in, not held and each of its
+windows is **at most 95%** — even when another account now ranks first. Moving a
 session means recreating its container, so it only moves once its account is
 nearly drained (or held, or signed out); the next agent launch after that puts
 it on the first account with room. A container that is not running gets the
 first account in the order straight away.
 
 **When every usable account is above 95%** the work still runs — on the
-account it is already on, else the one with the lowest 5-hour usage — because
+account it is already on, else the one whose fullest window is least full — because
 there is no hold to wait for; a refusal then holds that account as usual.
 **When every signed-in account is held** the work waits for the first hold to
 lift.
@@ -280,12 +300,13 @@ Work pinned to an account that is held does not have to wait: it **fails
 over** to another account, chosen by `pickFailoverAccount`
 (`server/src/claude/failover.ts`):
 
-1. candidates are the other accounts that are signed in, not held, and whose
-   5-hour usage is **at most 95%** — an account above that would only be
-   refused minutes later (a 5-hour window with no reading counts as 0%);
+1. candidates are the other accounts that are signed in, not held, and with
+   room: each window at **at most 95%**. An account above that would soon be
+   refused (a window with no reading counts as 0%);
 2. of those, the first in the [drain order](#automatic-choice) wins: no 7-day
-   window first, then the lowest 7-day usage, then unknown usage, ties to the
-   lower 5-hour usage and the position in the list;
+   window first, then the week that resets soonest, then unknown usage, ties
+   to the lower 7-day usage, the lower 5-hour usage and the position in the
+   list;
 3. work whose container already fails over to an account stays on it while it
    still qualifies, rather than being moved for a better-ranked one.
 

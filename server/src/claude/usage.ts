@@ -46,6 +46,20 @@ export const CLAUDE_REFRESH_COOLDOWN_MS = 60_000;
 export const CLAUDE_USAGE_TICK_MS = 5_000;
 /** Cap on one usage request, so a hung API cannot pin the ticker. */
 const FETCH_TIMEOUT_MS = 15_000;
+/**
+ * The longest wait between usage reads of an account that keep failing for a
+ * passing reason (a 429, a 5xx, the network): the first retry waits
+ * `CLAUDE_USAGE_CACHE_MS`, each failure in a row doubles it up to this, and a
+ * `Retry-After` longer than the doubling is honoured up to this as well.
+ */
+export const CLAUDE_USAGE_BACKOFF_MAX_MS = 10 * 60_000;
+/**
+ * How long the last good reading keeps standing while reads fail for a
+ * passing reason, and never past the reset of one of its windows. Dropping it
+ * at the first 429 would make the account's usage "unknown", which sends it to
+ * the back of the automatic choice.
+ */
+export const CLAUDE_USAGE_KEEP_MS = 30 * 60_000;
 /** The `claude -p` step starts a model call as well as a container. */
 const PROMPT_REFRESH_MIN_TIMEOUT_MS = 90_000;
 
@@ -131,12 +145,34 @@ function expired(at: number | null, now: number): boolean {
 
 export type FetchLike = (url: string, init: RequestInit) => Promise<Response>;
 
+/** One read of the usage endpoint, with what the service needs to pace the next. */
+export interface ClaudeUsageAnswer {
+  readonly usage: ClaudeUsage;
+  /**
+   * The read failed for a reason that passes by itself — rate limited, a
+   * server error, the network — rather than one only a new login or a fix
+   * helps with. The last good reading stands meanwhile.
+   */
+  readonly transient: boolean;
+  /** How long the endpoint asked us to wait (`Retry-After`), when it did. */
+  readonly retryAfterMs: number | null;
+}
+
 /** Asks the usage endpoint with one access token. Never throws. */
 export async function fetchClaudeUsage(
   baseUrl: string,
   accessToken: string,
   fetchImpl: FetchLike = fetch,
 ): Promise<ClaudeUsage> {
+  return (await requestClaudeUsage(baseUrl, accessToken, fetchImpl)).usage;
+}
+
+/** {@link fetchClaudeUsage}, saying whether a failure will pass by itself. Never throws. */
+export async function requestClaudeUsage(
+  baseUrl: string,
+  accessToken: string,
+  fetchImpl: FetchLike = fetch,
+): Promise<ClaudeUsageAnswer> {
   const url = `${baseUrl.replace(/\/+$/, '')}${CLAUDE_USAGE_PATH}`;
   let response: Response;
   try {
@@ -150,27 +186,48 @@ export async function fetchClaudeUsage(
       signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
     });
   } catch (cause) {
-    return failedClaudeUsage(`The usage request failed: ${describe(cause)}`);
+    return passing(failedClaudeUsage(`The usage request failed: ${describe(cause)}`));
   }
   if (!response.ok) {
     const body = (await response.text().catch(() => '')).trim().slice(0, 300);
-    return failedClaudeUsage(
+    const usage = failedClaudeUsage(
       `The usage endpoint answered ${String(response.status)}${body === '' ? '' : `: ${body}`}`,
     );
+    if (response.status !== 429 && response.status < 500) return settled(usage);
+    return passing(usage, retryAfter(response.headers.get('retry-after')));
   }
   let body: unknown;
   try {
     body = await response.json();
   } catch {
-    return failedClaudeUsage('The usage endpoint did not answer with JSON.');
+    return passing(failedClaudeUsage('The usage endpoint did not answer with JSON.'));
   }
-  if (!isRecord(body)) return failedClaudeUsage('The usage endpoint answered with no usage.');
-  return {
+  if (!isRecord(body)) return passing(failedClaudeUsage('The usage endpoint answered with no usage.'));
+  return settled({
     fiveHour: usageWindow(body['five_hour'] ?? body['fiveHour']),
     sevenDay: usageWindow(body['seven_day'] ?? body['sevenDay']),
     fetchedAt: new Date().toISOString(),
     error: null,
-  };
+  });
+}
+
+/** An answer whose failure passes by itself (see {@link ClaudeUsageAnswer.transient}). */
+function passing(usage: ClaudeUsage, retryAfterMs: number | null = null): ClaudeUsageAnswer {
+  return { usage, transient: true, retryAfterMs };
+}
+
+/** A good answer, or a failure only a new login or a fix helps with. */
+function settled(usage: ClaudeUsage): ClaudeUsageAnswer {
+  return { usage, transient: false, retryAfterMs: null };
+}
+
+/** A `Retry-After` header in ms: delay-seconds or an HTTP date; `null` when absent or unreadable. */
+function retryAfter(header: string | null): number | null {
+  const value = header?.trim() ?? '';
+  if (value === '') return null;
+  if (/^\d+$/.test(value)) return Number(value) * 1000;
+  const at = Date.parse(value);
+  return Number.isNaN(at) ? null : Math.max(0, at - Date.now());
 }
 
 /** A window the API reports; anything else (absent, `null`, no number) is `null`. */
@@ -242,6 +299,10 @@ export class ClaudeUsageService {
   private readonly lastFailedRefresh = new Map<string, number>();
   /** When the sweep last probed a token that had not expired yet, per account. */
   private readonly lastSweep = new Map<string, number>();
+  /** Usage reads in a row that failed for a passing reason, per account. */
+  private readonly failedReads = new Map<string, number>();
+  /** Epoch ms before which the ticker does not read the account's usage again. */
+  private readonly nextRead = new Map<string, number>();
   private timer: NodeJS.Timeout | null = null;
   private ticking: Promise<void> | null = null;
   /** Told about every fetched answer; see {@link onUsage}. */
@@ -304,14 +365,14 @@ export class ClaudeUsageService {
     const ids = listClaudeAccounts(this.db).map((account) => account.id);
     const known = new Set(ids);
     for (const id of [...this.cached.keys()]) if (!known.has(id)) this.cached.delete(id);
-    for (const map of [this.lastFailedRefresh, this.lastSweep]) {
+    for (const map of [this.lastFailedRefresh, this.lastSweep, this.failedReads, this.nextRead]) {
       for (const id of [...map.keys()]) if (!known.has(id)) map.delete(id);
     }
     await Promise.all(
       ids.map(async (id) => {
         await this.sweep(id);
         const cached = this.cached.get(id);
-        if (cached === undefined || !this.isFresh(cached)) await this.refresh(id);
+        if (cached === undefined || (!this.isFresh(cached) && !this.backingOff(id))) await this.refresh(id);
       }),
     );
   }
@@ -346,22 +407,26 @@ export class ClaudeUsageService {
 
   /**
    * Fetches an account's usage now and caches it. Concurrent callers for the
-   * same account share one request. Never throws.
+   * same account share one request. A read that fails for a passing reason
+   * leaves the last good reading standing (see {@link CLAUDE_USAGE_KEEP_MS})
+   * and returns that. Never throws.
    */
   refresh(accountId: string): Promise<ClaudeUsage> {
     const inFlight = this.fetching.get(accountId);
     if (inFlight !== undefined) return inFlight;
     const started = this.read(accountId)
-      .catch((cause: unknown) => failedClaudeUsage(`The usage could not be read: ${describe(cause)}`))
-      .then((usage) => {
-        if (this.fetching.get(accountId) === started) {
-          this.cached.set(accountId, usage);
-          for (const listener of this.listeners) {
-            try {
-              listener(accountId, usage);
-            } catch (cause) {
-              logger.warn('a Claude usage listener failed', { account: accountId, error: describe(cause) });
-            }
+      .catch((cause: unknown) => settled(failedClaudeUsage(`The usage could not be read: ${describe(cause)}`)))
+      .then((answer) => {
+        if (this.fetching.get(accountId) !== started) return answer.usage;
+        const kept = this.pace(accountId, answer);
+        if (kept !== null) return kept;
+        const usage = answer.usage;
+        this.cached.set(accountId, usage);
+        for (const listener of this.listeners) {
+          try {
+            listener(accountId, usage);
+          } catch (cause) {
+            logger.warn('a Claude usage listener failed', { account: accountId, error: describe(cause) });
           }
         }
         return usage;
@@ -373,28 +438,71 @@ export class ClaudeUsageService {
     return started;
   }
 
-  private async read(accountId: string): Promise<ClaudeUsage> {
+  /**
+   * Paces the next read after `answer` and says whether the last good reading
+   * stands instead of it. A good answer clears the backoff. One that failed
+   * for a passing reason pushes the next read out (see
+   * {@link CLAUDE_USAGE_BACKOFF_MAX_MS}), and the cached reading is returned
+   * when it may stand: the caller then caches nothing and tells no listener.
+   * Any other failure clears the backoff and replaces the reading, as only a
+   * new login or a fix helps with it. `null` when `answer` is to be cached.
+   */
+  private pace(accountId: string, answer: ClaudeUsageAnswer): ClaudeUsage | null {
+    if (!answer.transient) {
+      this.failedReads.delete(accountId);
+      this.nextRead.delete(accountId);
+      return null;
+    }
+    const failures = (this.failedReads.get(accountId) ?? 0) + 1;
+    this.failedReads.set(accountId, failures);
+    const doubled = this.config.claudeUsageCacheMs * 2 ** Math.min(failures - 1, 16);
+    const wait = Math.min(CLAUDE_USAGE_BACKOFF_MAX_MS, Math.max(doubled, answer.retryAfterMs ?? 0));
+    this.nextRead.set(accountId, this.now() + wait);
+    const previous = this.cached.get(accountId);
+    return previous !== undefined && this.mayStand(previous) ? previous : null;
+  }
+
+  /** A good reading, younger than {@link CLAUDE_USAGE_KEEP_MS}, none of whose windows has reset since. */
+  private mayStand(usage: ClaudeUsage): boolean {
+    if (usage.error !== null) return false;
+    const now = this.now();
+    const age = now - Date.parse(usage.fetchedAt);
+    if (!Number.isFinite(age) || age >= CLAUDE_USAGE_KEEP_MS) return false;
+    return [usage.fiveHour, usage.sevenDay].every(
+      (window) => window?.resetsAt == null || Date.parse(window.resetsAt) > now,
+    );
+  }
+
+  /** The account's last reads failed for a passing reason and its next read is not due yet. */
+  private backingOff(accountId: string): boolean {
+    const next = this.nextRead.get(accountId);
+    return next !== undefined && this.now() < next;
+  }
+
+  private async read(accountId: string): Promise<ClaudeUsageAnswer> {
     const file = claudeCredentialsPath(this.config, accountId);
     let credentials = readClaudeCredentials(file);
     if (credentials.kind === 'oauth' && expired(credentials.expiresAt, this.now())) {
       if (expired(credentials.refreshTokenExpiresAt, this.now())) {
-        return failedClaudeUsage(CLAUDE_SIGN_IN_AGAIN);
+        return settled(failedClaudeUsage(CLAUDE_SIGN_IN_AGAIN));
       }
       if (!this.coolingDown(accountId)) await this.refreshToken(accountId);
       credentials = readClaudeCredentials(file);
       if (credentials.kind === 'oauth' && expired(credentials.expiresAt, this.now())) {
-        return failedClaudeUsage(CLAUDE_SIGN_IN_AGAIN);
+        return settled(failedClaudeUsage(CLAUDE_SIGN_IN_AGAIN));
       }
     }
     switch (credentials.kind) {
       case 'missing':
-        return failedClaudeUsage('This account has no credentials file; it has never been signed in.');
+        return settled(failedClaudeUsage('This account has no credentials file; it has never been signed in.'));
       case 'unreadable':
-        return failedClaudeUsage(`The credentials file could not be read: ${credentials.reason}`);
+        return settled(failedClaudeUsage(`The credentials file could not be read: ${credentials.reason}`));
       case 'not-oauth':
-        return failedClaudeUsage('This account is not signed in with a Claude.ai login, so it has no plan usage.');
+        return settled(
+          failedClaudeUsage('This account is not signed in with a Claude.ai login, so it has no plan usage.'),
+        );
       case 'oauth':
-        return fetchClaudeUsage(this.config.claudeUsageUrl, credentials.accessToken, this.fetchImpl);
+        return requestClaudeUsage(this.config.claudeUsageUrl, credentials.accessToken, this.fetchImpl);
     }
   }
 

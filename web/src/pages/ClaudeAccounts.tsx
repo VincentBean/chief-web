@@ -45,10 +45,10 @@ interface Removing {
 }
 
 /**
- * The 5-hour usage past which an automatically placed session moves to
- * another account; the server's `FAILOVER_MAX_FIVE_HOUR_UTILIZATION`.
+ * The usage of a 5-hour or 7-day window past which an automatically placed
+ * session moves to another account; the server's `ACCOUNT_MAX_UTILIZATION`.
  */
-const AUTOMATIC_MAX_FIVE_HOUR = 95;
+const AUTOMATIC_MAX_UTILIZATION = 95;
 
 function plural(count: number, noun: string): string {
   return `${String(count)} ${noun}${count === 1 ? '' : 's'}`;
@@ -348,8 +348,9 @@ export function ClaudeAccountsPanel() {
           accounts.length > 1 && (
             <p className="field__hint">
               Work that names no account is placed automatically: accounts without a 7-day limit first, then the
-              one with the lowest 7-day usage. A session stays on its account until its 5-hour window passes{' '}
-              {String(AUTOMATIC_MAX_FIVE_HOUR)}%. Make an account the default to send everything there instead.
+              one whose week resets soonest, so no weekly quota goes unused. A session stays on its account until
+              its 5-hour or 7-day usage passes {String(AUTOMATIC_MAX_UTILIZATION)}%. Make an account the default to
+              send everything there instead.
             </p>
           )
         )}

@@ -11,8 +11,8 @@ import {
 import { UsageLimitHold } from '../limits/index.js';
 import { logger } from '../lib/logger.js';
 import {
+  ACCOUNT_MAX_UTILIZATION,
   compareDrainOrder,
-  FAILOVER_MAX_FIVE_HOUR_UTILIZATION,
   type FailoverCandidate,
   type FailoverHold,
   type FailoverUsage,
@@ -39,6 +39,23 @@ function account(
       sevenDay: sevenDay === null ? null : { utilization: sevenDay },
     },
     ...extra,
+  };
+}
+
+/** An account with a running week that resets `days` after NOW (`null`: not started). */
+function weekly(
+  id: string,
+  fiveHour: number | null,
+  sevenDay: number,
+  days: number | null,
+): FailoverCandidate {
+  const resetsAt = days === null ? null : new Date(NOW.getTime() + days * 86_400_000).toISOString();
+  return {
+    ...account(id, fiveHour),
+    usage: {
+      fiveHour: fiveHour === null ? null : { utilization: fiveHour },
+      sevenDay: { utilization: sevenDay, resetsAt },
+    },
   };
 }
 
@@ -104,10 +121,13 @@ describe('pickFailoverAccount', () => {
     assert.equal(pickFailoverAccount([account('a1', 5, 40), account('a2', 60, 20)], [], NOW), 'a2');
   });
 
-  it(`never picks an account above ${String(FAILOVER_MAX_FIVE_HOUR_UTILIZATION)}% of its 5-hour window`, () => {
+  it(`never picks an account above ${String(ACCOUNT_MAX_UTILIZATION)}% of its 5-hour or its 7-day window`, () => {
     assert.equal(pickFailoverAccount([account('a1', 96), account('a2', 99)], [], NOW), null);
     // Exactly at the ceiling still qualifies.
     assert.equal(pickFailoverAccount([account('a1', 96), account('a2', 95)], [], NOW), 'a2');
+    // A plan with no 5-hour window (Max) is judged on its week.
+    assert.equal(pickFailoverAccount([weekly('a1', null, 97, 1), weekly('a2', 10, 60, 5)], [], NOW), 'a2');
+    assert.equal(pickFailoverAccount([weekly('a1', null, 97, 1)], [], NOW), null);
   });
 
   it('returns null when there is no candidate at all', () => {
@@ -200,7 +220,22 @@ describe('routing held work through the hold (US-015)', () => {
 });
 
 describe('compareDrainOrder', () => {
-  it('orders no 7-day window, then 7-day usage, then unknown usage, then 5-hour usage and position', () => {
+  it('orders no 7-day window, then the soonest 7-day reset, then a week not started, then unknown usage', () => {
+    const accounts = [
+      { ...account('a1', 0), usage: null },
+      weekly('a2', 0, 10, null),
+      weekly('a3', 0, 80, 4),
+      weekly('a4', 50, 20, 1),
+      account('a5', 30),
+      weekly('a6', 0, 5, null),
+    ];
+    assert.deepEqual(
+      [...accounts].sort(compareDrainOrder).map((candidate) => candidate.id),
+      ['a5', 'a4', 'a3', 'a6', 'a2', 'a1'],
+    );
+  });
+
+  it('breaks ties on 7-day usage, then 5-hour usage, then position', () => {
     const accounts = [
       { ...account('a1', 0), usage: null },
       account('a2', 30, 50),
@@ -217,6 +252,29 @@ describe('compareDrainOrder', () => {
 });
 
 describe('pickAutomaticAccount', () => {
+  it('spends the week that resets soonest first, whatever its usage or plan', () => {
+    // Production on 2027-01-01: a Max account (no 5-hour window) at 16% of a
+    // week ending in 5 days, listed first, and a Pro account at 59% of a week
+    // ending in 2. The Pro week's 41% is lost at its reset unless it is used.
+    const max = weekly('a1', null, 16, 5);
+    const pro = weekly('a2', 0, 59, 2);
+    assert.equal(pickAutomaticAccount([max, pro], [], NOW), 'a2');
+    assert.equal(pickFailoverAccount([max, pro], [], NOW), 'a2');
+    // Once the Pro account is nearly out of room, the Max account takes over.
+    assert.equal(pickAutomaticAccount([max, weekly('a2', 96, 70, 2)], [], NOW), 'a1');
+    assert.equal(pickAutomaticAccount([max, weekly('a2', 20, 96, 2)], [], NOW), 'a1');
+  });
+
+  it('leaves a week that has not started until the running ones are spent', () => {
+    assert.equal(pickAutomaticAccount([weekly('a1', 0, 0, null), weekly('a2', 40, 50, 6)], [], NOW), 'a2');
+  });
+
+  it('keeps an account with no 5-hour window until its week is nearly used up', () => {
+    const others = [weekly('a2', 0, 10, 1)];
+    assert.equal(pickAutomaticAccount([weekly('a1', null, 95, 6), ...others], [], NOW, 'a1'), 'a1');
+    assert.equal(pickAutomaticAccount([weekly('a1', null, 96, 6), ...others], [], NOW, 'a1'), 'a2');
+  });
+
   it('drains accounts with no 7-day window first, then the least-used 7-day one', () => {
     assert.equal(pickAutomaticAccount([account('a1', 10, 0), account('a2', 70)], [], NOW), 'a2');
     assert.equal(
@@ -231,7 +289,7 @@ describe('pickAutomaticAccount', () => {
     assert.equal(pickAutomaticAccount([account('a1', 95, 80), account('a2', 0, 10)], [], NOW, 'a1'), 'a1');
   });
 
-  it(`leaves the current account once it passes ${String(FAILOVER_MAX_FIVE_HOUR_UTILIZATION)}%, or is held or signed out`, () => {
+  it(`leaves the current account once it passes ${String(ACCOUNT_MAX_UTILIZATION)}%, or is held or signed out`, () => {
     const others = [account('a2', 50, 30), account('a3', 0, 60)];
     assert.equal(pickAutomaticAccount([account('a1', 96, 10), ...others], [], NOW, 'a1'), 'a2');
     assert.equal(pickAutomaticAccount([account('a1', 10, 10), ...others], held('a1'), NOW, 'a1'), 'a2');
@@ -241,11 +299,13 @@ describe('pickAutomaticAccount', () => {
     );
   });
 
-  it('still runs when every usable account is above the ceiling: on the current one, else the least 5-hour usage', () => {
+  it('still runs when every usable account is above the ceiling: on the current one, else the least full', () => {
     const accounts = [account('a1', 99, 10), account('a2', 97, 90), account('a3', 98)];
     assert.equal(pickAutomaticAccount(accounts, [], NOW, 'a1'), 'a1');
     assert.equal(pickAutomaticAccount(accounts, [], NOW), 'a2');
     assert.equal(pickAutomaticAccount(accounts, held('a2'), NOW), 'a3');
+    // Its fullest window counts, so a Max week at 99% loses to a Pro at 97%.
+    assert.equal(pickAutomaticAccount([weekly('a1', null, 99, 3), account('a2', 97, 96)], [], NOW), 'a2');
   });
 
   it('returns null only when no signed-in account is free of a hold', () => {
