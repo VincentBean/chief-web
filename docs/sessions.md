@@ -323,6 +323,22 @@ The endpoints are `GET /api/stacks`, `POST /api/stacks/<first session id>/merge`
 with `{ "method": "squash" | "merge" | "rebase" }` (`202`, with the job), and
 `GET /api/stack-merges/<job id>`. The agent API never merges anything.
 
+**Merge all in order** is about one stack. [**Merge all**](interface.md#merge-all),
+at the top of the repository's panel, is about every open `chief/` pull request
+of the repository, stacks included. It also merges parents first and releases
+each held pull request the same way, but it differs in what it does with trouble:
+
+| | Merge all in order | Merge all |
+| --- | --- | --- |
+| Merges | one stack | every open `chief/` pull request of the repository |
+| A conflict | stops | has Claude Code [resolve it, and merges that unread](merge-conflicts.md#when-merge-all-runs-the-fixer) |
+| Another pull request it cannot merge | stops | skips it and what builds on it, and goes on |
+| Checks that are not required and fail or still run | merges anyway | waits up to 30 minutes, then skips it |
+| **Stop** button | no | yes |
+
+Only one of the two runs in a repository at a time; the other is refused with
+`409` until it is over.
+
 ## Claude account
 
 chief-web can have [several Claude accounts](claude-auth.md), and each session

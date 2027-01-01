@@ -161,12 +161,15 @@ export type Mergeability = 'conflicted' | 'clean' | 'unknown';
 /** What the conflict fixer needs to know about one pull request. */
 export interface PullRequestMergeability {
   readonly number: number;
+  /** Whether it is still open; a closed one has no meaningful {@link mergeable}. */
+  readonly state: 'open' | 'merged' | 'closed';
   readonly mergeable: Mergeability;
   /**
    * `mergeable_state` verbatim — `dirty`, `clean`, `blocked`, `behind`,
    * `unknown`, … It is undocumented and open-ended, so it is carried as a
-   * string for logging and never branched on; {@link mergeable} is the
-   * decision. `unknown` when the body did not carry one.
+   * string and {@link mergeable} is the decision; only `draft` and
+   * `unstable` are read, as reasons to wait with a merge
+   * (merge-when-ready.ts). `unknown` when the body did not carry one.
    */
   readonly mergeableState: string;
   readonly headSha: string;
@@ -486,6 +489,7 @@ function toPullRequestMergeability(value: unknown): PullRequestMergeability | nu
 
   return {
     number: body['number'],
+    state: body['merged'] === true ? 'merged' : body['state'] === 'closed' ? 'closed' : 'open',
     mergeable: toMergeability(body['mergeable']),
     mergeableState: readField(body, 'mergeable_state') ?? 'unknown',
     headSha,

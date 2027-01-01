@@ -5,7 +5,6 @@ import {
   fetchPrRun,
   fetchStackMerge,
   fetchStacks,
-  MERGE_METHOD_LABELS,
   type MergeMethod,
   type Stack,
   type StackMerge,
@@ -40,6 +39,7 @@ import { Icon } from '../Icon.tsx';
 import { Link } from '../router.tsx';
 import { since } from '../schedule.ts';
 import { useToast } from '../toast.tsx';
+import { hasMergeable, MergeAllCard, MergeAllDialog, MergeMethodField, useRepositoryMerges } from './MergeAll.tsx';
 import { Badge, EmptyState, Notice, PageHeader, Panel, Skeleton, StatusBadge } from '../ui.tsx';
 
 /**
@@ -87,6 +87,7 @@ export function PullRequests() {
   const [confirmingStack, setConfirmingStack] = useState<Stack | null>(null);
   const [mergeMethod, setMergeMethod] = useState<MergeMethod>('squash');
   const [startingMerge, setStartingMerge] = useState(false);
+  const [mergingAll, setMergingAll] = useState<RepositoryPullRequests | null>(null);
   /** Merges whose ending has been announced, so a late poll never says it twice. */
   const announced = useRef(new Set<string>());
   const loadedAt = useRef(0);
@@ -145,6 +146,16 @@ export function PullRequests() {
     load();
     loadStacks();
   }, [load, loadStacks]);
+
+  const onMergeAllOver = useCallback((): void => {
+    load({ refresh: true });
+    loadStacks();
+  }, [load, loadStacks]);
+  const mergeAll = useRepositoryMerges(onMergeAllOver);
+  const stackMerging = (repositoryId: string): boolean =>
+    stacks.some(
+      (stack) => stack.repositoryId === repositoryId && stack.merge !== null && (merges[stack.merge.id] ?? stack.merge).running,
+    );
 
   // A running stack merge is followed until it is over; then the pull
   // requests it merged are read from GitHub again.
@@ -443,10 +454,24 @@ export function PullRequests() {
           icon="repo"
           meta={<span className="panel__meta muted">{group.error !== null ? 'not loaded' : `${String(group.pullRequests.length)} open`}</span>}
           actions={
-            <a className="link" href={`https://github.com/${group.githubSlug}/pulls`} target="_blank" rel="noreferrer">
-              {group.githubSlug}
-              <Icon name="link-external" />
-            </a>
+            <>
+              <a className="link" href={`https://github.com/${group.githubSlug}/pulls`} target="_blank" rel="noreferrer">
+                {group.githubSlug}
+                <Icon name="link-external" />
+              </a>
+              {hasMergeable(group) && (
+                <button
+                  type="button"
+                  className="button button--small button--primary"
+                  disabled={mergeAll.isRunning(group.repositoryId) || stackMerging(group.repositoryId)}
+                  onClick={() => setMergingAll(group)}
+                >
+                  <Icon name="git-pull-request" />
+                  {mergeAll.isRunning(group.repositoryId) ? 'Merging…' : 'Merge all'}
+                  <span className="visually-hidden"> chief pull requests of {group.repositoryName}</span>
+                </button>
+              )}
+            </>
           }
         >
           {group.error !== null && (
@@ -454,6 +479,7 @@ export function PullRequests() {
               Could not read pull requests for <code className="mono">{group.githubSlug}</code>: {group.message ?? group.error}
             </Notice>
           )}
+          <MergeAllCard job={mergeAll.jobs[group.repositoryId]} onStop={mergeAll.stop} />
           {stacks
             .filter((stack) => stack.repositoryId === group.repositoryId)
             .map((stack) => (
@@ -461,6 +487,7 @@ export function PullRequests() {
                 key={stack.rootSessionId}
                 stack={stack}
                 merge={stack.merge === null ? null : (merges[stack.merge.id] ?? stack.merge)}
+                blocked={mergeAll.isRunning(group.repositoryId)}
                 onMerge={() => setConfirmingStack(stack)}
               />
             ))}
@@ -550,25 +577,21 @@ export function PullRequests() {
           not merge: a conflict, a missing approval, a pull request that is still being reviewed. Everything before it stays
           merged. <strong>A merge cannot be undone.</strong>
         </p>
-        <div className="field">
-          <label className="field__label" htmlFor="stack-merge-method">
-            Merge method
-          </label>
-          <select
-            id="stack-merge-method"
-            className="field__input"
-            value={mergeMethod}
-            onChange={(event) => setMergeMethod(event.target.value as MergeMethod)}
-          >
-            {(Object.keys(MERGE_METHOD_LABELS) as MergeMethod[]).map((method) => (
-              <option key={method} value={method}>
-                {MERGE_METHOD_LABELS[method]}
-              </option>
-            ))}
-          </select>
-          <p className="field__hint">Used for every pull request of the stack. The repository has to allow it.</p>
-        </div>
+        <MergeMethodField
+          id="stack-merge-method"
+          value={mergeMethod}
+          onChange={setMergeMethod}
+          hint="Used for every pull request of the stack. The repository has to allow it."
+        />
       </ConfirmDialog>
+
+      <MergeAllDialog
+        target={mergingAll}
+        method={mergeMethod}
+        onMethod={setMergeMethod}
+        merges={mergeAll}
+        onClose={() => setMergingAll(null)}
+      />
 
       <ConfirmDialog
         open={confirmingReview !== null}
@@ -614,10 +637,13 @@ const MERGE_PHASE_LABEL: Record<NonNullable<StackMerge['current']>['phase'], str
 function StackCard({
   stack,
   merge,
+  blocked,
   onMerge,
 }: {
   readonly stack: Stack;
   readonly merge: StackMerge | null;
+  /** A Merge all is going in the repository; the server refuses a stack merge until it is over. */
+  readonly blocked: boolean;
   readonly onMerge: () => void;
 }) {
   const running = merge?.running === true;
@@ -633,7 +659,7 @@ function StackCard({
           <span className="row__meta">Each builds on the one before it. Merged parents first.</span>
         </div>
         <div className="row__actions">
-          <button type="button" className="button button--small button--primary" disabled={running || open.length === 0} onClick={onMerge}>
+          <button type="button" className="button button--small button--primary" disabled={running || blocked || open.length === 0} onClick={onMerge}>
             {running ? 'Merging…' : 'Merge all in order'}
           </button>
         </div>

@@ -53,7 +53,9 @@
   force-pushes, and it refuses a push that is not a fast-forward — but what it
   checks before pushing is mechanical: no conflict markers, nothing git still
   calls unmerged. Nothing is built and nothing is tested. Re-read a pull request
-  it touched before merging, or switch it off in Settings.
+  it touched before merging, or switch it off in Settings. **Merge all** runs
+  the same fixer, whatever that setting says, and
+  [merges the result unread](merge-conflicts.md#when-merge-all-runs-the-fixer).
 - There is no HTTPS termination. Put a reverse proxy in front if you expose it
   beyond localhost.
 

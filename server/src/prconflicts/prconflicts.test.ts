@@ -136,6 +136,7 @@ function openPullRequest(overrides: Partial<OpenPullRequest> = {}): OpenPullRequ
 function mergeability(overrides: Partial<PullRequestMergeability> = {}): PullRequestMergeability {
   return {
     number: 1,
+    state: 'open',
     mergeable: 'clean',
     mergeableState: 'clean',
     headSha: 'head000',

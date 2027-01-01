@@ -114,6 +114,18 @@ describe('the GitHub client', () => {
       assert.equal(result.baseSha, 'base-sha');
     });
 
+    it('tells an open pull request from a merged and a closed one', async () => {
+      const path = 'GET /repos/acme/one/pulls/61';
+      const stateOf = async (extra: Record<string, unknown>) => {
+        replies[path] = { status: 200, body: pull(extra) };
+        return (await fetchPullRequestMergeability(TOKEN, baseUrl, 'acme/one', 61)).state;
+      };
+
+      assert.equal(await stateOf({ state: 'open', merged: false }), 'open');
+      assert.equal(await stateOf({ state: 'closed', merged: true }), 'merged');
+      assert.equal(await stateOf({ state: 'closed', merged: false }), 'closed');
+    });
+
     it('carries the pull request description, and copes with one that has none', async () => {
       replies['GET /repos/acme/one/pulls/61'] = {
         status: 200,

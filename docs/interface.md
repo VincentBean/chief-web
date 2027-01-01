@@ -99,6 +99,24 @@ repository or branch. A session created from
 [feedback](sessions.md#feedback-sessions) has a **Feedback** badge next to its
 status, here and in the header of its page. The sidebar's counts link to the matching filter.
 
+**Several sessions at once.** Every row has a checkbox, and **Select all
+sessions shown** ticks everything the current filters show. A bar at the bottom
+then offers the actions below. The number on each button is how many of the
+ticked sessions it applies to; it leaves the others alone, and at zero it is
+disabled.
+
+| Button | Applies to | What it does |
+| --- | --- | --- |
+| **Start** | `pending` sessions that are cloned, `ready` sessions not on the queue | Asks first, naming them. Marks a pending session ready, then starts its build. What finds no free slot waits in the [build queue](scheduling.md#concurrency-and-the-build-queue), and a session with a start time still ahead is left to its schedule. |
+| **Retry** | `failed` sessions | The same as the row's **Retry**, without asking. |
+| **Leave queue** | sessions on the build queue | The same as the row's **Leave queue**, without asking. |
+| **Delete** | every ticked session | Asks once, naming every session and pointing out the ones that are mid-build. What goes and what stays is under [Deleting a session](#deleting-a-session). |
+
+The sessions are done one after another, and one that fails does not stop the
+rest. The failures are listed in the bar with their reasons, such as the first
+error of a PRD that does not parse, and those sessions stay ticked so you can
+try again. Changing a filter or the search unticks the rows it hides.
+
 **The list is polled every 3 seconds, not pushed.** A session is moved along by
 the build loop, the planning terminal and the delivery step — all in other
 processes, none of them able to reach a browser tab — and the whole list is a
@@ -215,6 +233,62 @@ merge method, then merges the stack in the background, releasing each held
 draft before it merges it, and stops at the first pull request GitHub will not
 merge. The card shows which session it is on and what GitHub said while it
 waits. See [Merging a stack](sessions.md#merging-a-stack).
+
+### Merge all
+
+**Merge all**, at the top of a repository's panel, merges the open `chief/` pull
+requests of that repository one after another, and has Claude Code resolve the
+conflicts it meets on the way. The button shows when the repository has at least
+one such pull request that is not from a fork. It is disabled while a Merge all
+or a stack merge is running there.
+
+> ⚠️ **A merge cannot be undone, and a conflict Claude Code resolved is merged
+> without anyone reading it.** See
+> [When Merge all runs the fixer](merge-conflicts.md#when-merge-all-runs-the-fixer).
+
+Pressing it merges nothing yet. It opens a dialog with:
+
+- **what will be merged, in order**: the lowest number first, except that a
+  session's parent always comes before it;
+- **what is left out, and why**: drafts (unless only an unmerged parent earlier
+  in the list keeps it one), pull requests chief-web is still building,
+  reviewing or fixing, ones that target another branch than they should, and
+  ones that build on a session that is not in the list;
+- **how many others are not touched**: other branches, and forks;
+- **the merge method**: squash, merge commit or rebase, used for all of them.
+  The repository has to allow it.
+
+After you confirm, it runs in the background. For each pull request chief-web
+waits until GitHub will merge it, for up to 30 minutes, and also waits while
+checks that are not required are failing or still running. One that cannot be
+merged is skipped with its reason, together with everything that builds on it,
+and the next one gets its turn.
+
+A card in the panel shows the current pull request, what it is waiting on, and
+what is merged, skipped and still to come. You can close the page; the card is
+there again when you come back. **Stop** ends it before the next merge. A
+conflict fix that is already running still finishes and pushes, but its pull
+request is not merged. At the end the card is the summary: it marks the pull
+requests whose **conflicts were fixed by Claude** and gives the reason for each
+skipped one. A server restart ends a Merge all and clears the card; what was
+merged stays merged, and pressing the button again picks up what is still open.
+
+| Endpoint | What it does |
+| --- | --- |
+| `GET /api/pull-requests/<repository id>/merge-all` | `{ plan, job }`: what would be merged now, read from GitHub, and the repository's last Merge all or `null`. |
+| `POST /api/pull-requests/<repository id>/merge-all` | Starts one and answers `202` with the job. |
+| `GET /api/repository-merges` | `{ merges }`: the last Merge all of each repository since the server started. |
+| `GET /api/repository-merges/<job id>` | Follows one. |
+| `DELETE /api/repository-merges/<job id>` | Stops one. The answer can still say `running`, until the current step is over. |
+
+The `POST` takes
+`{ "method": "squash" | "merge" | "rebase", "numbers": [12, 15] }`. Both are
+required. `numbers` are the pull requests you confirmed: the plan is worked out
+again at the start, and nothing outside that list is merged. It answers `409`
+while a Merge all (`repository_merge_running`) or a stack merge
+(`stack_merge_running`) runs in that repository, and when no Claude account is
+signed in (`claude_not_authenticated`). The [agent API](send-to-chief.md) has no
+merge endpoint.
 
 ## Repositories
 

@@ -41,3 +41,8 @@ export {
   isCandidate,
   PrConflictService,
 } from './service.js';
+export {
+  type ConflictFixResult,
+  type ConflictFixWaitOptions,
+  fixConflictsAndWait,
+} from './wait.js';
